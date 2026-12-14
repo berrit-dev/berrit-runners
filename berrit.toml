@@ -1,0 +1,21 @@
+[review]
+approval_after_edit = "keep"
+self_approval = false
+require_resolved_threads = true
+
+[[rule]]
+paths = ["**"]
+approvers = ["*"]
+count = 1
+
+[[rule]]
+paths = ["**"]
+approvers = ["agent:berrit-clanker"]
+count = 1
+
+[train]
+window = 1
+
+[github]
+mirror_prs = false
+reviews_as_votes = false

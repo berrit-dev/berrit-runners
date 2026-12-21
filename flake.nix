@@ -1,0 +1,210 @@
+{
+  description = "Berrit CI runners";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    crane.url = "github:ipetkov/crane";
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+      crane,
+      ...
+    }:
+    let
+      inherit (nixpkgs) lib;
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+
+      forEachSystem =
+        f:
+        lib.genAttrs systems (
+          system:
+          let
+            pkgs = import nixpkgs {
+              inherit system;
+              overlays = [ rust-overlay.overlays.default ];
+            };
+            rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+            craneLib = (crane.mkLib pkgs).overrideToolchain (
+              p: p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml
+            );
+            nightly = pkgs.rust-bin.selectLatestNightlyWith (toolchain: toolchain.minimal);
+            rustup = pkgs.runCommand "rustup-alone-${pkgs.rustup.version}" { } ''
+              mkdir -p $out/bin && ln -s ${pkgs.rustup}/bin/rustup $out/bin/rustup
+            '';
+
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./crates
+              ];
+            };
+
+            nextestSrc = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./.config
+                ./crates
+              ];
+            };
+
+            fmtSrc = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./rustfmt.toml
+                ./crates
+                ./fuzz
+              ];
+            };
+
+            commonArgs = {
+              inherit src;
+              pname = "berrit-runner";
+              inherit ((lib.importTOML ./Cargo.toml).workspace.package) version;
+              strictDeps = true;
+              doCheck = false;
+              cargoExtraArgs = "--locked -p berrit-runner";
+            };
+
+            cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+            berrit-runner = craneLib.buildPackage (
+              commonArgs
+              // {
+                inherit cargoArtifacts;
+                meta = {
+                  description = "Self-hosted runner for Berrit";
+                  license = pkgs.lib.licenses.asl20;
+                  mainProgram = "berrit-runner";
+                };
+              }
+            );
+
+            workspaceArgs = commonArgs // {
+              pname = "berrit-runner-workspace";
+              doCheck = true;
+              cargoExtraArgs = "--locked";
+            };
+            workspaceArtifacts = craneLib.buildDepsOnly workspaceArgs;
+          in
+          f {
+            inherit
+              pkgs
+              rustToolchain
+              craneLib
+              nightly
+              rustup
+              nextestSrc
+              fmtSrc
+              berrit-runner
+              workspaceArgs
+              workspaceArtifacts
+              ;
+          }
+        );
+    in
+    {
+      overlays.default = final: _prev: {
+        berrit-runner = self.packages.${final.stdenv.hostPlatform.system}.berrit-runner;
+      };
+
+      packages = forEachSystem (
+        { berrit-runner, ... }:
+        {
+          inherit berrit-runner;
+          default = berrit-runner;
+        }
+      );
+
+      devShells = forEachSystem (
+        {
+          pkgs,
+          rustToolchain,
+          nightly,
+          rustup,
+          ...
+        }:
+        {
+          default = pkgs.mkShell {
+            packages = [
+              rustToolchain
+              pkgs.cargo-nextest
+              pkgs.cargo-deny
+              pkgs.cargo-machete
+              pkgs.cargo-fuzz
+              pkgs.actionlint
+              pkgs.git
+              pkgs.openssl
+              pkgs.bubblewrap
+              pkgs.just
+              rustup
+            ];
+            BERRIT_NIGHTLY_BIN = "${nightly}/bin";
+            NIX_LD_USE_RESPONSE_FILE = "0";
+          };
+        }
+      );
+
+      checks = forEachSystem (
+        {
+          craneLib,
+          nextestSrc,
+          fmtSrc,
+          berrit-runner,
+          workspaceArgs,
+          workspaceArtifacts,
+          ...
+        }:
+        {
+          berrit-runner-build = berrit-runner;
+
+          berrit-runner-fmt = craneLib.cargoFmt {
+            inherit (workspaceArgs) pname version;
+            src = fmtSrc;
+          };
+
+          berrit-runner-fuzz-fmt = craneLib.cargoFmt {
+            pname = "berrit-runner-fuzz";
+            inherit (workspaceArgs) version;
+            src = fmtSrc;
+            cargoExtraArgs = "--manifest-path fuzz/Cargo.toml --all";
+          };
+
+          berrit-runner-clippy = craneLib.cargoClippy (
+            workspaceArgs
+            // {
+              cargoArtifacts = workspaceArtifacts;
+              cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+            }
+          );
+
+          berrit-runner-nextest = craneLib.cargoNextest (
+            workspaceArgs
+            // {
+              src = nextestSrc;
+              doCheck = true;
+              cargoArtifacts = workspaceArtifacts;
+              cargoNextestExtraArgs = "--workspace";
+              PROPTEST_CASES = "1000";
+            }
+          );
+        }
+      );
+    };
+}

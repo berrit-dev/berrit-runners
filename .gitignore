@@ -1,0 +1,14 @@
+target/
+.env
+# devenv and direnv state
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+.direnv/
+# `nix build` output links
+result
+result-*
+# Fuzz run outputs and synced lockfile (committed fuzz/corpus/ is tracked)
+fuzz/artifacts/
+fuzz/coverage/
+fuzz/Cargo.lock

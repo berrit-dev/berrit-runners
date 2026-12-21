@@ -43,6 +43,10 @@
               mkdir -p $out/bin && ln -s ${pkgs.rustup}/bin/rustup $out/bin/rustup
             '';
 
+            # Cargo parses all workspace members declared in ./Cargo.toml (including
+            # crates/berrit-mock-server and crates/xtask manifests/targets), so ./crates
+            # stays intact in `src` while excluding nix/, docs/, fuzz/, and repo metadata.
+            # `berrit-runner` still isolates its own dependency build via `-p berrit-runner`.
             src = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.unions [
@@ -102,6 +106,22 @@
               cargoExtraArgs = "--locked";
             };
             workspaceArtifacts = craneLib.buildDepsOnly workspaceArgs;
+
+            berrit-mock-server = craneLib.buildPackage (
+              workspaceArgs
+              // {
+                pname = "berrit-mock-server";
+                cargoExtraArgs = "--locked -p berrit-mock-server";
+                cargoArtifacts = workspaceArtifacts;
+                nativeCheckInputs = [ pkgs.git ];
+                SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+                meta = {
+                  description = "Local mock Berrit server for NixOS VM integration tests";
+                  license = pkgs.lib.licenses.asl20;
+                  mainProgram = "berrit-mock-server";
+                };
+              }
+            );
           in
           f {
             inherit
@@ -113,6 +133,7 @@
               nextestSrc
               fmtSrc
               berrit-runner
+              berrit-mock-server
               workspaceArgs
               workspaceArtifacts
               ;
@@ -122,6 +143,13 @@
     {
       overlays.default = final: _prev: {
         berrit-runner = self.packages.${final.stdenv.hostPlatform.system}.berrit-runner;
+      };
+
+      nixosModules = rec {
+        berrit-runner = import ./nix/nixos-module.nix {
+          defaultPackage = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.berrit-runner;
+        };
+        default = berrit-runner;
       };
 
       packages = forEachSystem (
@@ -168,6 +196,7 @@
           nextestSrc,
           fmtSrc,
           berrit-runner,
+          berrit-mock-server,
           workspaceArgs,
           workspaceArtifacts,
           ...
@@ -207,6 +236,16 @@
               SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             }
           );
+
+          nixos-module-eval = import ./nix/nixos-eval-tests.nix {
+            inherit pkgs lib nixpkgs;
+            nixosModule = self.nixosModules.default;
+          };
+
+          nixos-vm-test = import ./nix/nixos-test.nix {
+            inherit pkgs berrit-runner berrit-mock-server;
+            nixosModule = self.nixosModules.default;
+          };
         }
       );
     };

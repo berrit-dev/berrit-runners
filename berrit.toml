@@ -1,11 +1,11 @@
 [review]
-approval_after_edit = "keep"
-self_approval = false
+approval_after_edit = "reset"
+self_approval = true
 require_resolved_threads = true
 
 [[rule]]
 paths = ["**"]
-approvers = ["*"]
+approvers = ["@chetan"]
 count = 1
 
 [train]

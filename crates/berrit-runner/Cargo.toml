@@ -1,0 +1,17 @@
+[package]
+name = "berrit-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "berrit-runner"
+path = "src/main.rs"
+
+[dependencies]
+berrit-runner-core = { path = "../berrit-runner-core" }
+clap.workspace = true
+
+[lints]
+workspace = true

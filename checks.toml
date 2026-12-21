@@ -1,1 +1,7 @@
-check = []
+[[check]]
+name = "check"
+on = ["push", "train"]
+paths = ["**"]
+required = true
+timeout = "1h"
+workflow = "ci.yml"

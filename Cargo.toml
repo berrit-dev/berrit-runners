@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/berrit-runner-core",
     "crates/berrit-runner",
+    "crates/berrit-mock-server",
     "crates/xtask",
 ]
 exclude = ["fuzz"]

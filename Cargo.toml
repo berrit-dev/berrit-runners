@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/berrit-runner-core",
+    "crates/berrit-runner",
+    "crates/xtask",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive", "env"] }
+proptest = "1"
+serde_json = "1"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(kani)"] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.dev.package.proptest]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3

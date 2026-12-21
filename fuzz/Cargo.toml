@@ -15,10 +15,33 @@ cargo-fuzz = true
 arbitrary = { version = "=1.5.0", features = ["derive"] }
 berrit-runner-core = { path = "../crates/berrit-runner-core" }
 libfuzzer-sys = "=0.4.13"
+serde_json = "1"
+uuid = { version = "1", default-features = false }
 
 [[bin]]
-name = "smoke"
-path = "fuzz_targets/smoke.rs"
+name = "protocol_json"
+path = "fuzz_targets/protocol_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_pem"
+path = "fuzz_targets/crypto_pem.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secret_masker"
+path = "fuzz_targets/secret_masker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cache_and_exec"
+path = "fuzz_targets/cache_and_exec.rs"
 test = false
 doc = false
 bench = false

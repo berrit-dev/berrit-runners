@@ -1,0 +1,5 @@
+# Pin curve25519-dalek 4.1.3 to its pure-Rust serial backend on nightly so the
+# nightly-only AVX-512 SIMD backend (RUSTSEC-2026-0620) is never compiled even
+# when running `cargo` directly inside `fuzz/`.
+[build]
+rustflags = ["--cfg", "curve25519_dalek_backend=\"serial\""]

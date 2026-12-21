@@ -1,73 +1,64 @@
-//! Pure core types and deterministic domain logic for Berrit CI runners (no IO).
+//! Pure core types and deterministic domain logic for Berrit CI runners (strictly zero-IO).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use std::error::Error;
-use std::fmt;
-use std::str::FromStr;
+pub mod cache;
+pub mod crypto;
+pub mod execution;
+pub mod mask;
+pub mod protocol;
+pub mod state;
+
+pub use zeroize::Zeroizing;
+
+pub use crate::protocol::{
+    DEFAULT_HEARTBEAT_SECS, MAX_ERROR_SUMMARY_BYTES, MAX_LOG_CHUNK_BYTES, MAX_POLL_TIMEOUT_SECS,
+    MAX_RUNNER_NAME_LEN, MIN_LOG_INTERVAL_SECS, ParseRunnerNameError, RunnerName,
+};
+
+/// Wrapper that zeroizes sensitive memory on drop via [`zeroize::Zeroizing`] on all normal builds,
+/// while avoiding `zeroize`'s x86 `asm!("")` fence under `#[cfg(kani)]` (unsupported by CBMC).
+#[cfg(not(kani))]
+pub(crate) type Zeroized<T> = zeroize::Zeroizing<T>;
+
+#[cfg(kani)]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Zeroized<T>(T);
+
+#[cfg(kani)]
+impl<T> Zeroized<T> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+#[cfg(kani)]
+impl<T> std::ops::Deref for Zeroized<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(kani)]
+impl<T> std::ops::DerefMut for Zeroized<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[cfg(kani)]
+impl AsRef<[u8]> for Zeroized<Vec<u8>> {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 /// Minimum retry backoff delay in seconds.
 pub const MIN_BACKOFF_SECS: u32 = 1;
 
 /// Maximum retry backoff delay in seconds (5 minutes).
 pub const MAX_BACKOFF_SECS: u32 = 300;
-
-/// Maximum length of a [`RunnerName`], in Unicode scalar values (matching `berrit-core`).
-pub const MAX_RUNNER_NAME_LEN: usize = 100;
-
-/// Error returned when parsing a [`RunnerName`] fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseRunnerNameError {
-    input: String,
-}
-
-impl fmt::Display for ParseRunnerNameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invalid runner name {:?}: expected 1..={MAX_RUNNER_NAME_LEN} characters once trimmed with no control characters",
-            self.input
-        )
-    }
-}
-
-impl Error for ParseRunnerNameError {}
-
-/// A validated runner name: 1 to 100 Unicode characters once trimmed, with no control characters.
-///
-/// Matches `berrit-core::runners::RunnerName`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RunnerName(String);
-
-impl RunnerName {
-    /// Returns the validated, trimmed runner name as a string slice.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl FromStr for RunnerName {
-    type Err = ParseRunnerNameError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let s = raw.trim();
-        let valid = (1..=MAX_RUNNER_NAME_LEN).contains(&s.chars().count())
-            && !s.chars().any(char::is_control);
-        if valid {
-            Ok(Self(s.to_owned()))
-        } else {
-            Err(ParseRunnerNameError {
-                input: raw.to_owned(),
-            })
-        }
-    }
-}
-
-impl fmt::Display for RunnerName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 /// Computes a bounded exponential retry backoff in seconds for zero-based `attempt`.
 ///
@@ -157,26 +148,6 @@ mod tests {
     }
 
     proptest! {
-        #[test]
-        fn runner_name_matches_spec_for_arbitrary_strings(raw in any::<String>()) {
-            let trimmed = raw.trim();
-            let should_accept = (1..=MAX_RUNNER_NAME_LEN).contains(&trimmed.chars().count())
-                && !trimmed.chars().any(char::is_control);
-
-            match raw.parse::<RunnerName>() {
-                Ok(parsed) => {
-                    prop_assert!(should_accept);
-                    prop_assert_eq!(parsed.as_str(), trimmed);
-                    prop_assert_eq!(parsed.to_string(), trimmed);
-                    let reparsed: RunnerName = parsed.to_string().parse().unwrap();
-                    prop_assert_eq!(reparsed, parsed);
-                }
-                Err(_) => {
-                    prop_assert!(!should_accept);
-                }
-            }
-        }
-
         #[test]
         fn runner_name_round_trips_valid_unicode_with_padding(
             lead in "[ \t\n]{0,4}",

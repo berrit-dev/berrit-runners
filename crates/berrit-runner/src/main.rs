@@ -1,60 +1,72 @@
-//! Berrit CI runner binary.
+//! Berrit CI runner binary entrypoint.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use berrit_runner_core::RunnerName;
-use clap::{Parser, Subcommand};
+use anyhow::{Context as _, Result};
+use berrit_runner::cli::{
+    Cli, Command, execute_fingerprint, execute_keygen, format_fingerprint_output,
+    format_keygen_output,
+};
+use berrit_runner::client::install_crypto_provider;
+use berrit_runner::config::{ConfigOverrides, FileConfig, LogFormat, RunnerConfig};
+use berrit_runner::daemon;
+use clap::Parser as _;
+use tracing_subscriber::EnvFilter;
 
-#[derive(Debug, Parser)]
-#[command(name = "berrit-runner", version, about = "Berrit CI runner")]
-struct Cli {
-    /// Optional runner name validated against berrit-runner-core naming rules.
-    #[arg(long)]
-    name: Option<RunnerName>,
+#[tokio::main]
+async fn main() -> Result<()> {
+    install_crypto_provider();
 
-    #[command(subcommand)]
-    command: Option<Command>,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Print runner version information.
-    Version,
-}
-
-fn main() {
     let cli = Cli::parse();
     match cli.command {
-        Some(Command::Version) | None => {
-            if let Some(name) = cli.name {
-                println!("berrit-runner {} ({name})", env!("CARGO_PKG_VERSION"));
-            } else {
-                println!("berrit-runner {}", env!("CARGO_PKG_VERSION"));
+        Command::Version => {
+            println!("berrit-runner {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Command::Keygen(args) => {
+            let info = execute_keygen(&args)?;
+            let rendered = format_keygen_output(&info, args.json)?;
+            print!("{rendered}");
+            if args.json {
+                println!();
             }
+            Ok(())
+        }
+        Command::Fingerprint(args) => {
+            let info = execute_fingerprint(&args)?;
+            let rendered = format_fingerprint_output(&info, args.json)?;
+            println!("{rendered}");
+            Ok(())
+        }
+        Command::Run(args) => {
+            let file_cfg = args
+                .config
+                .as_deref()
+                .map(FileConfig::from_file)
+                .transpose()
+                .context("failed to load runner config file")?;
+            let config = RunnerConfig::resolve(file_cfg, ConfigOverrides::from(args))
+                .context("invalid runner configuration")?;
+            init_tracing(config.log_format);
+            let _ = daemon::run(config).await?;
+            Ok(())
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use clap::error::ErrorKind;
-
-    use super::*;
-
-    #[test]
-    fn cli_accepts_and_trims_valid_runner_name() {
-        let cli = Cli::try_parse_from(["berrit-runner", "--name", "  venus-01  "]).unwrap();
-        assert_eq!(cli.name.as_ref().map(RunnerName::as_str), Some("venus-01"));
-    }
-
-    #[test]
-    fn cli_rejects_invalid_runner_name() {
-        for bad in ["", "   ", "bad\nname"] {
-            let err = Cli::try_parse_from(["berrit-runner", "--name", bad]).unwrap_err();
-            assert_eq!(
-                err.kind(),
-                ErrorKind::ValueValidation,
-                "expected RunnerName validation error for {bad:?}, got {err}"
-            );
+fn init_tracing(format: LogFormat) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr);
+    match format {
+        LogFormat::Pretty => {
+            let _ = builder.pretty().try_init();
+        }
+        LogFormat::Json => {
+            let _ = builder.json().try_init();
+        }
+        LogFormat::Compact => {
+            let _ = builder.compact().try_init();
         }
     }
 }

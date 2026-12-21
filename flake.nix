@@ -163,6 +163,7 @@
 
       checks = forEachSystem (
         {
+          pkgs,
           craneLib,
           nextestSrc,
           fmtSrc,
@@ -199,9 +200,11 @@
             // {
               src = nextestSrc;
               doCheck = true;
+              nativeBuildInputs = [ pkgs.git ];
               cargoArtifacts = workspaceArtifacts;
               cargoNextestExtraArgs = "--workspace";
               PROPTEST_CASES = "1000";
+              SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             }
           );
         }

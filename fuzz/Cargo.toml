@@ -1,0 +1,24 @@
+[package]
+name = "berrit-runner-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace so stable builds never see nightly fuzz targets.
+# `cargo xtask fuzz` copies the root Cargo.lock here before each build.
+[workspace]
+
+[dependencies]
+arbitrary = { version = "=1.5.0", features = ["derive"] }
+berrit-runner-core = { path = "../crates/berrit-runner-core" }
+libfuzzer-sys = "=0.4.13"
+
+[[bin]]
+name = "smoke"
+path = "fuzz_targets/smoke.rs"
+test = false
+doc = false
+bench = false

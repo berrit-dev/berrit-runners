@@ -364,7 +364,7 @@ Flake URL: **`github:berrit-dev/berrit-runners`** — Supported platforms: `x86_
 | `nixosModules.default` / `berrit-runner` | NixOS module (`services.berrit-runner.instances.<name>`), defaulting `package` to this flake's `berrit-runner`. |
 | `overlays.default` | Adds `pkgs.berrit-runner` to a Nixpkgs overlay. |
 | `lib.mkOciImage` | Overridable OCI image builder function ([`nix/oci.nix`](nix/oci.nix)). |
-| `devShells.<system>.default` | Development shell with Rust toolchain, `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-fuzz`, `actionlint`, `git`, `openssl`, `bubblewrap`, `just`, and `rustup`. |
+| `devShells.<system>.default` | Development shell with Rust toolchain, `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-fuzz`, `git`, `openssl`, `bubblewrap`, `just`, and `rustup`. |
 | `checks.<system>.*` | `berrit-runner-build`, `berrit-runner-fmt`, `berrit-runner-fuzz-fmt`, `berrit-runner-clippy`, `berrit-runner-nextest`, `nixos-module-eval`, `nixos-vm-test`, `oci-image-check`. |
 
 </details>
@@ -450,7 +450,7 @@ Common [`just`](justfile) tasks:
 
 | Command | Description |
 | --- | --- |
-| `just check` | Run all checks: lockfile pin parity, `cargo fmt --check` (workspace + `fuzz/`), `cargo deny`, `cargo machete`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, `cargo xtask fuzz --check` (when `BERRIT_NIGHTLY_BIN` is set), and `actionlint`. |
+| `just check` | Run all checks: lockfile pin parity, `cargo fmt --check` (workspace + `fuzz/`), `cargo deny`, `cargo machete`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, and `cargo xtask fuzz --check` (when `BERRIT_NIGHTLY_BIN` is set). |
 | `just test [args...]` | Run workspace tests via `cargo-nextest` (respects `PROPTEST_CASES` and `NEXTEST_PROFILE`). |
 | `just fmt` | Format workspace and `fuzz/` Rust sources. |
 | `just check-pins` | Verify `flake.lock` and `devenv.lock` pin identical `nixpkgs` and `rust-overlay` revisions. |

@@ -232,7 +232,6 @@
               pkgs.cargo-deny
               pkgs.cargo-machete
               pkgs.cargo-fuzz
-              pkgs.actionlint
               pkgs.git
               pkgs.openssl
               pkgs.bubblewrap

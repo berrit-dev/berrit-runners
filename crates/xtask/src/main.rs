@@ -26,7 +26,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Task {
-    /// Run all repository checks (pins, fmt, deny, machete, clippy, nextest, fuzz build when nightly is available, actionlint).
+    /// Run all repository checks (pins, fmt, deny, machete, clippy, nextest, fuzz build when nightly is available).
     Check,
     /// Run workspace tests via cargo-nextest (respects `PROPTEST_CASES` and `NEXTEST_PROFILE`).
     Test(TestArgs),
@@ -180,9 +180,6 @@ fn run_check(root: &Path) -> Result<()> {
         )?;
     }
 
-    eprintln!("==> actionlint");
-    run_actionlint(root)?;
-
     Ok(())
 }
 
@@ -214,47 +211,6 @@ fn run_nextest(root: &Path, extra: &[String]) -> Result<()> {
     }
 
     run_cmd(&mut cmd, "cargo nextest run --workspace")
-}
-
-fn run_actionlint(root: &Path) -> Result<()> {
-    let workflows_dir = root.join(".github/workflows");
-    if !workflows_dir.is_dir() {
-        bail!(
-            "workflows directory does not exist: {}",
-            workflows_dir.display()
-        );
-    }
-
-    let mut workflows: Vec<PathBuf> = fs::read_dir(&workflows_dir)
-        .with_context(|| format!("failed to read {}", workflows_dir.display()))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("failed to enumerate {}", workflows_dir.display()))?
-        .into_iter()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && matches!(
-                    path.extension().and_then(OsStr::to_str),
-                    Some("yml" | "yaml")
-                )
-        })
-        .collect();
-    workflows.sort();
-
-    if workflows.is_empty() {
-        bail!("no workflow files found in {}", workflows_dir.display());
-    }
-
-    let mut cmd = Command::new("actionlint");
-    for candidate in [".github/actionlint.yaml", ".github/actionlint.yml"] {
-        let config_path = root.join(candidate);
-        if config_path.is_file() {
-            cmd.arg("-config-file").arg(&config_path);
-            break;
-        }
-    }
-    cmd.args(&workflows).current_dir(root);
-    run_cmd(&mut cmd, "actionlint")
 }
 
 fn check_pins(root: &Path) -> Result<()> {

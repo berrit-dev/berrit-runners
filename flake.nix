@@ -20,6 +20,7 @@
     }:
     let
       inherit (nixpkgs) lib;
+      mkOciImage = import ./nix/oci.nix { inherit lib; };
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -122,6 +123,19 @@
                 };
               }
             );
+
+            oci-image = mkOciImage {
+              inherit pkgs berrit-runner;
+            };
+
+            oci-image-minimal = mkOciImage {
+              inherit pkgs berrit-runner;
+              tag = "minimal";
+              includeNix = false;
+              includeDevenv = false;
+              includeDirenv = false;
+              includeBubblewrap = true;
+            };
           in
           f {
             inherit
@@ -134,6 +148,8 @@
               fmtSrc
               berrit-runner
               berrit-mock-server
+              oci-image
+              oci-image-minimal
               workspaceArgs
               workspaceArtifacts
               ;
@@ -141,6 +157,10 @@
         );
     in
     {
+      lib = {
+        inherit mkOciImage;
+      };
+
       overlays.default = final: _prev: {
         berrit-runner = self.packages.${final.stdenv.hostPlatform.system}.berrit-runner;
       };
@@ -153,10 +173,46 @@
       };
 
       packages = forEachSystem (
-        { berrit-runner, ... }:
         {
-          inherit berrit-runner;
+          berrit-runner,
+          oci-image,
+          oci-image-minimal,
+          ...
+        }:
+        {
+          inherit berrit-runner oci-image oci-image-minimal;
           default = berrit-runner;
+        }
+      );
+
+      apps = forEachSystem (
+        {
+          berrit-runner,
+          oci-image,
+          oci-image-minimal,
+          ...
+        }:
+        {
+          berrit-runner = {
+            type = "app";
+            program = lib.getExe berrit-runner;
+            meta.description = "Self-hosted runner for Berrit";
+          };
+          default = {
+            type = "app";
+            program = lib.getExe berrit-runner;
+            meta.description = "Self-hosted runner for Berrit";
+          };
+          oci-image = {
+            type = "app";
+            program = "${oci-image}";
+            meta.description = "Stream the Nix-capable Berrit runner OCI image archive to stdout";
+          };
+          oci-image-minimal = {
+            type = "app";
+            program = "${oci-image-minimal}";
+            meta.description = "Stream the minimal Berrit runner OCI image archive to stdout";
+          };
         }
       );
 
@@ -197,6 +253,8 @@
           fmtSrc,
           berrit-runner,
           berrit-mock-server,
+          oci-image,
+          oci-image-minimal,
           workspaceArgs,
           workspaceArtifacts,
           ...
@@ -245,6 +303,17 @@
           nixos-vm-test = import ./nix/nixos-test.nix {
             inherit pkgs berrit-runner berrit-mock-server;
             nixosModule = self.nixosModules.default;
+          };
+
+          oci-image-check = import ./nix/oci-tests.nix {
+            inherit
+              pkgs
+              lib
+              mkOciImage
+              berrit-runner
+              oci-image
+              oci-image-minimal
+              ;
           };
         }
       );

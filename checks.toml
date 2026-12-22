@@ -1,9 +1,9 @@
 [[check]]
 name = "check"
-on = ["push", "train"]
+on = ["train"]
 paths = ["**"]
 required = true
 timeout = "1h"
-run = "just check && nix flake check --print-build-logs"
+run = "just check && nix flake check"
 labels = ["venus"]
 cache = ["target"]

@@ -50,14 +50,14 @@ let
     in
     lib.assertMsg matched "Expected assertion failure (${label}) containing ${builtins.toJSON needle}, got: ${builtins.toJSON failures}";
 
-  assertTypeError =
+  assertEvalError =
     label: selector: moduleCfg:
     let
       res = builtins.tryEval (selector (evalNixos moduleCfg));
     in
-    lib.assertMsg (!res.success) "Expected type-check error (${label}), but evaluation succeeded";
+    lib.assertMsg (!res.success) "Expected evaluation error (${label}), but evaluation succeeded";
 
-  # 1. Valid multi-instance configuration exercising LoadCredential, autoGenerateKeys,
+  # 1. Valid multi-instance configuration exercising LoadCredential, runnerIdFile vs runnerId,
   #    process-group, bubblewrap, ephemeral, devenv/direnv, and disabled instances.
   validEval = evalNixos {
     services.berrit-runner.instances = {
@@ -82,7 +82,8 @@ let
         package = stubPkg;
         serverUrl = "http://127.0.0.1:8080";
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819202";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/beta/ml.key";
+        ed25519KeyFile = "/run/secrets/beta/ed.key";
         ephemeral = true;
         capacity = 1;
         shutdownGraceSeconds = 45;
@@ -114,7 +115,8 @@ let
   defaultPkgEval = evalNixos {
     services.berrit-runner.instances.def = {
       runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819203";
-      autoGenerateKeys = true;
+      mlDsaKeyFile = "/run/secrets/def/ml.key";
+      ed25519KeyFile = "/run/secrets/def/ed.key";
     };
   };
 
@@ -140,7 +142,8 @@ let
     services.berrit-runner.instances.nonix = {
       package = stubPkg;
       runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819205";
-      autoGenerateKeys = true;
+      mlDsaKeyFile = "/run/secrets/nonix/ml.key";
+      ed25519KeyFile = "/run/secrets/nonix/ed.key";
       isolation.mode = "bubblewrap";
     };
   };
@@ -154,7 +157,8 @@ let
         services.berrit-runner.instances.dup = {
           package = stubPkg;
           runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819206";
-          autoGenerateKeys = true;
+          mlDsaKeyFile = "/run/secrets/dup/ml.key";
+          ed25519KeyFile = "/run/secrets/dup/ed.key";
         };
       }
     )
@@ -201,9 +205,7 @@ let
     (lib.assertMsg (lib.hasInfix "--ml-dsa-key-file %d/ml-dsa-key" alphaSvc.serviceConfig.ExecStart) "alpha ExecStart must pass %d/ml-dsa-key")
     (lib.assertMsg (lib.hasInfix "--ed25519-key-file %d/ed25519-key" alphaSvc.serviceConfig.ExecStart) "alpha ExecStart must pass %d/ed25519-key")
     (lib.assertMsg (lib.hasInfix "--runner-id-file %d/runner-id" alphaSvc.serviceConfig.ExecStart) "alpha ExecStart must pass %d/runner-id")
-    (lib.assertMsg (
-      !(alphaSvc.serviceConfig ? ExecStartPre)
-    ) "alpha without autoGenerateKeys must not set ExecStartPre")
+    (lib.assertMsg (!(alphaSvc.serviceConfig ? ExecStartPre)) "alpha must not set ExecStartPre")
     (lib.assertMsg (
       alphaSvc.serviceConfig.RestrictNamespaces == true
     ) "process-group instance must set RestrictNamespaces = true")
@@ -269,24 +271,33 @@ let
         lib.hasInfix "LoadCredential=ml-dsa-key:/run/secrets/alpha/ml.key" alphaUnitText
         && lib.hasInfix "LoadCredential=ed25519-key:/run/secrets/alpha/ed.key" alphaUnitText
         && lib.hasInfix "LoadCredential=runner-id:/run/secrets/alpha/runner-id" alphaUnitText
+        && !(lib.hasInfix "ExecStartPre=" alphaUnitText)
         && lib.hasInfix "KillMode=mixed" alphaUnitText
         && lib.hasInfix "ProtectSystem=strict" alphaUnitText
         && lib.hasInfix "NoNewPrivileges=true" alphaUnitText
       )
-      "rendered berrit-runner-alpha.service unit text must contain LoadCredential and hardening directives"
+      "rendered berrit-runner-alpha.service unit text must contain LoadCredential and hardening directives without ExecStartPre"
     )
-    (lib.assertMsg (
-      lib.hasInfix "ExecStartPre=" betaUnitText
-      && lib.hasInfix "RestrictNamespaces=false" betaUnitText
-      && lib.hasInfix "AF_NETLINK" betaUnitText
-    ) "rendered berrit-runner-beta.service unit text must contain ExecStartPre and bubblewrap settings")
+    (lib.assertMsg
+      (
+        lib.hasInfix "LoadCredential=ml-dsa-key:/run/secrets/beta/ml.key" betaUnitText
+        && lib.hasInfix "LoadCredential=ed25519-key:/run/secrets/beta/ed.key" betaUnitText
+        && !(lib.hasInfix "ExecStartPre=" betaUnitText)
+        && lib.hasInfix "RestrictNamespaces=false" betaUnitText
+        && lib.hasInfix "AF_NETLINK" betaUnitText
+      )
+      "rendered berrit-runner-beta.service unit text must contain LoadCredential and bubblewrap settings without ExecStartPre"
+    )
     (lib.assertMsg (lib.elem "d /var/lib/berrit-runner 0755 root root -" validEval.config.systemd.tmpfiles.rules) "systemd.tmpfiles.rules must provision /var/lib/berrit-runner as 0755 root:root")
     (lib.assertMsg (
-      !(betaSvc.serviceConfig ? LoadCredential)
-    ) "beta with autoGenerateKeys + static runnerId must not set LoadCredential")
-    (lib.assertMsg (lib.hasInfix "keygen --output-dir /var/lib/berrit-runner/beta/keys --if-missing" betaSvc.serviceConfig.ExecStartPre) "beta ExecStartPre must invoke keygen --if-missing")
-    (lib.assertMsg (lib.hasInfix "--ml-dsa-key-file /var/lib/berrit-runner/beta/keys/ml.key" betaSvc.serviceConfig.ExecStart) "beta ExecStart must pass generated ml.key path")
-    (lib.assertMsg (lib.hasInfix "--ed25519-key-file /var/lib/berrit-runner/beta/keys/ed.key" betaSvc.serviceConfig.ExecStart) "beta ExecStart must pass generated ed.key path")
+      betaSvc.serviceConfig.LoadCredential == [
+        "ml-dsa-key:/run/secrets/beta/ml.key"
+        "ed25519-key:/run/secrets/beta/ed.key"
+      ]
+    ) "beta with static runnerId must wire LoadCredential for keys only")
+    (lib.assertMsg (!(betaSvc.serviceConfig ? ExecStartPre)) "beta must not set ExecStartPre")
+    (lib.assertMsg (lib.hasInfix "--ml-dsa-key-file %d/ml-dsa-key" betaSvc.serviceConfig.ExecStart) "beta ExecStart must pass %d/ml-dsa-key")
+    (lib.assertMsg (lib.hasInfix "--ed25519-key-file %d/ed25519-key" betaSvc.serviceConfig.ExecStart) "beta ExecStart must pass %d/ed25519-key")
     (lib.assertMsg (
       !(lib.hasInfix "--runner-id-file" betaSvc.serviceConfig.ExecStart)
     ) "beta with static runnerId must not pass --runner-id-file")
@@ -381,21 +392,23 @@ let
     ) "importing nixosModule multiple times must deduplicate cleanly via key")
   ];
 
-  # 3. Negative assertion and type-error tests covering every invalid configuration guard.
+  # 3. Negative assertion and type/eval-error tests covering every invalid configuration guard.
   negativeChecks = [
     (assertHasFailure "both runnerId and runnerIdFile" "exactly one of `runnerId` or `runnerIdFile`" {
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
         runnerIdFile = "/run/secrets/runner-id";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
       };
     })
     (assertHasFailure "neither runnerId nor runnerIdFile" "exactly one of `runnerId` or `runnerIdFile`"
       {
         services.berrit-runner.instances.bad = {
           package = stubPkg;
-          autoGenerateKeys = true;
+          mlDsaKeyFile = "/run/secrets/ml.key";
+          ed25519KeyFile = "/run/secrets/ed.key";
         };
       }
     )
@@ -403,7 +416,8 @@ let
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerId = "not-a-uuid";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
       };
     })
     (assertHasFailure "mlDsaKeyFile inside nix store" "outside /nix/store" {
@@ -434,7 +448,8 @@ let
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerIdFile = "${builtins.storeDir}/00000000000000000000000000000000-id";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
       };
     })
     (assertHasFailure "double-slash //nix/store/x bypass" "outside /nix/store" {
@@ -509,32 +524,20 @@ let
         ed25519KeyFile = "/run/secrets/ed.key";
       };
     })
-    (assertHasFailure "autoGenerateKeys with mlDsaKeyFile set"
-      "must be null when `autoGenerateKeys = true`"
-      {
-        services.berrit-runner.instances.bad = {
-          package = stubPkg;
-          runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-          autoGenerateKeys = true;
-          mlDsaKeyFile = "/run/secrets/ml.key";
-        };
-      }
-    )
-    (assertHasFailure "autoGenerateKeys=false missing keys"
-      "both `mlDsaKeyFile` and `ed25519KeyFile` must be set"
-      {
-        services.berrit-runner.instances.bad = {
-          package = stubPkg;
-          runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-          autoGenerateKeys = false;
-        };
-      }
-    )
+    (assertHasFailure "empty credential path" "outside /nix/store" {
+      services.berrit-runner.instances.bad = {
+        package = stubPkg;
+        runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
+        mlDsaKeyFile = "";
+        ed25519KeyFile = "/run/secrets/ed.key";
+      };
+    })
     (assertHasFailure "ephemeral with capacity=2" "`ephemeral = true` requires `capacity = 1`" {
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
         ephemeral = true;
         capacity = 2;
       };
@@ -543,14 +546,16 @@ let
       services.berrit-runner.instances."../bad" = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
       };
     })
     (assertHasFailure "too-long instance name (> 17 chars)" "31-character username limit" {
       services.berrit-runner.instances."this-name-is-too-long" = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
       };
     })
     (assertHasFailure "invalid serverUrl scheme" "`serverUrl` must start with" {
@@ -558,7 +563,8 @@ let
         package = stubPkg;
         serverUrl = "ftp://example.com";
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
       };
     })
     (assertHasFailure "bubblewrap without user namespaces"
@@ -568,7 +574,8 @@ let
         services.berrit-runner.instances.bad = {
           package = stubPkg;
           runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-          autoGenerateKeys = true;
+          mlDsaKeyFile = "/run/secrets/ml.key";
+          ed25519KeyFile = "/run/secrets/ed.key";
           isolation.mode = "bubblewrap";
         };
       }
@@ -578,7 +585,8 @@ let
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
         isolation = {
           mode = "bubblewrap";
           bubblewrap.bindNixDaemon = true;
@@ -589,7 +597,8 @@ let
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
         isolation = {
           mode = "bubblewrap";
           bubblewrap.extraRoBinds = [ "/etc/../secret" ];
@@ -600,7 +609,8 @@ let
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
         user = "root";
         createUser = false;
       };
@@ -609,7 +619,8 @@ let
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
         group = "Bad Group!";
         createUser = false;
       };
@@ -619,13 +630,15 @@ let
         a = {
           package = stubPkg;
           runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-          autoGenerateKeys = true;
+          mlDsaKeyFile = "/run/secrets/a/ml.key";
+          ed25519KeyFile = "/run/secrets/a/ed.key";
           user = "sharedrunner";
         };
         b = {
           package = stubPkg;
           runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819202";
-          autoGenerateKeys = true;
+          mlDsaKeyFile = "/run/secrets/b/ml.key";
+          ed25519KeyFile = "/run/secrets/b/ed.key";
           user = "sharedrunner";
         };
       };
@@ -637,12 +650,14 @@ let
           a = {
             package = stubPkg;
             runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-            autoGenerateKeys = true;
+            mlDsaKeyFile = "/run/secrets/a/ml.key";
+            ed25519KeyFile = "/run/secrets/a/ed.key";
           };
           b = {
             package = stubPkg;
             runnerId = "0193B4C8-7F2E-7A51-9C3D-5E6F70819201";
-            autoGenerateKeys = true;
+            mlDsaKeyFile = "/run/secrets/b/ml.key";
+            ed25519KeyFile = "/run/secrets/b/ed.key";
           };
         };
       }
@@ -651,7 +666,8 @@ let
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
         extraEnvironment.PATH = "/tmp/evil";
       };
     })
@@ -659,12 +675,80 @@ let
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-        autoGenerateKeys = true;
+        mlDsaKeyFile = "/run/secrets/ml.key";
+        ed25519KeyFile = "/run/secrets/ed.key";
         extraEnvironment.BERRIT_ISOLATION = "process-group";
       };
     })
+    # Missing required key options & removed option evaluation errors.
+    (assertEvalError "omitting mlDsaKeyFile fails module evaluation"
+      (eval: builtins.length (failedAssertions eval))
+      {
+        services.berrit-runner.instances.bad = {
+          package = stubPkg;
+          runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
+          ed25519KeyFile = "/run/secrets/ed.key";
+        };
+      }
+    )
+    (assertEvalError "omitting ed25519KeyFile fails module evaluation"
+      (eval: builtins.length (failedAssertions eval))
+      {
+        services.berrit-runner.instances.bad = {
+          package = stubPkg;
+          runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
+          mlDsaKeyFile = "/run/secrets/ml.key";
+        };
+      }
+    )
+    (assertEvalError "omitting both key files fails systemd unit evaluation"
+      (
+        eval:
+        builtins.deepSeq eval.config.systemd.services."berrit-runner-bad".serviceConfig.LoadCredential true
+      )
+      {
+        services.berrit-runner.instances.bad = {
+          package = stubPkg;
+          runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
+        };
+      }
+    )
+    (assertEvalError "setting mlDsaKeyFile = null fails type-check"
+      (eval: eval.config.services.berrit-runner.instances.bad.mlDsaKeyFile)
+      {
+        services.berrit-runner.instances.bad = {
+          package = stubPkg;
+          runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
+          mlDsaKeyFile = null;
+          ed25519KeyFile = "/run/secrets/ed.key";
+        };
+      }
+    )
+    (assertEvalError "setting ed25519KeyFile = null fails type-check"
+      (eval: eval.config.services.berrit-runner.instances.bad.ed25519KeyFile)
+      {
+        services.berrit-runner.instances.bad = {
+          package = stubPkg;
+          runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
+          mlDsaKeyFile = "/run/secrets/ml.key";
+          ed25519KeyFile = null;
+        };
+      }
+    )
+    (assertEvalError "unknown option rejected by submodule"
+      (eval: builtins.length (failedAssertions eval))
+      {
+        services.berrit-runner.instances.bad = {
+          package = stubPkg;
+          runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
+          mlDsaKeyFile = "/run/secrets/ml.key";
+          ed25519KeyFile = "/run/secrets/ed.key";
+          unknownOption = true;
+        };
+      }
+    )
     # Type-check rejections enforced by singleLineStr (blocks path literals and newline directive injection).
-    (assertTypeError "Nix path literal passed to mlDsaKeyFile"
+    (assertEvalError "Nix path literal passed to mlDsaKeyFile"
       (eval: eval.config.services.berrit-runner.instances.bad.mlDsaKeyFile)
       {
         services.berrit-runner.instances.bad = {
@@ -675,7 +759,7 @@ let
         };
       }
     )
-    (assertTypeError "newline directive injection in mlDsaKeyFile"
+    (assertEvalError "newline directive injection in mlDsaKeyFile"
       (eval: eval.config.services.berrit-runner.instances.bad.mlDsaKeyFile)
       {
         services.berrit-runner.instances.bad = {
@@ -686,14 +770,15 @@ let
         };
       }
     )
-    (assertTypeError "newline injection in serverUrl"
+    (assertEvalError "newline injection in serverUrl"
       (eval: eval.config.services.berrit-runner.instances.bad.serverUrl)
       {
         services.berrit-runner.instances.bad = {
           package = stubPkg;
           serverUrl = "https://berrit.example.com\nUser=root";
           runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
-          autoGenerateKeys = true;
+          mlDsaKeyFile = "/run/secrets/ml.key";
+          ed25519KeyFile = "/run/secrets/ed.key";
         };
       }
     )
@@ -722,7 +807,7 @@ pkgs.runCommand "nixos-module-eval"
     grep -q 'mode = "process-group"' "$alphaTomlPath"
 
     # Verify generated beta TOML matches expected Bubblewrap & ephemeral settings with zero secret paths.
-    ! grep -E '(ml_dsa_key_file|ed25519_key_file|runner_id_file|unregister_on_shutdown)' "$betaTomlPath"
+    ! grep -E '(ml_dsa_key_file|ed25519_key_file|runner_id_file|/run/secrets|unregister_on_shutdown)' "$betaTomlPath"
     grep -q 'runner_id = "0193b4c8-7f2e-7a51-9c3d-5e6f70819202"' "$betaTomlPath"
     grep -q 'ephemeral = true' "$betaTomlPath"
     grep -q 'log_format = "json"' "$betaTomlPath"

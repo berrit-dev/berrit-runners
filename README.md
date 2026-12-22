@@ -115,9 +115,9 @@ Add `github:berrit-dev/berrit-runners` to your system flake and import `berrit-r
 > **Security:** Provision `mlDsaKeyFile`, `ed25519KeyFile`, and `runnerIdFile` with a secrets manager such as [agenix](https://github.com/ryantm/agenix) or [sops-nix](https://github.com/Mic92/sops-nix) (or root-owned `0400` files outside `/nix/store`). Never pass Nix path literals (such as `./ml.key`), which copy secrets into the world-readable `/nix/store`—the module rejects `/nix/store` paths at evaluation time and loads secret files at runtime via systemd `LoadCredential` so the unprivileged runner user never needs direct read access to `/run/secrets`.
 
 <details>
-<summary>Bubblewrap isolation, boot-time autoGenerateKeys, and hardening</summary>
+<summary>Bubblewrap isolation and hardening</summary>
 
-Set `isolation.mode = "bubblewrap"` to sandbox job subprocesses in Linux namespaces, and optionally set `autoGenerateKeys = true` to run `berrit-runner keygen --if-missing` in `ExecStartPre` (writing keys into `/var/lib/berrit-runner/<name>/keys`):
+Set `isolation.mode = "bubblewrap"` to sandbox job subprocesses in Linux namespaces (provision `mlDsaKeyFile` and `ed25519KeyFile` at runtime via [agenix](https://github.com/ryantm/agenix), [sops-nix](https://github.com/Mic92/sops-nix), or root-owned `0400` files):
 
 ```nix
 # configuration.nix
@@ -127,9 +127,10 @@ Set `isolation.mode = "bubblewrap"` to sandbox job subprocesses in Linux namespa
 
   services.berrit-runner.instances.sandbox = {
     serverUrl = "https://app.berrit.dev";
-    # Replace with the Runner ID after registering the generated public keys
-    runnerId = "00000000-0000-0000-0000-000000000000";
-    autoGenerateKeys = true;
+    runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819202";
+    # Managed at runtime via agenix, sops-nix, or root-owned 0400 files
+    mlDsaKeyFile = "/run/secrets/berrit/sandbox-ml.key";
+    ed25519KeyFile = "/run/secrets/berrit/sandbox-ed.key";
 
     capacity = 2;
     isolation = {
@@ -152,12 +153,6 @@ Set `isolation.mode = "bubblewrap"` to sandbox job subprocesses in Linux namespa
 }
 ```
 
-**First-boot registration with `autoGenerateKeys = true`**
-
-1. Deploy (`nixos-rebuild switch`). `ExecStartPre` creates `/var/lib/berrit-runner/sandbox/keys/{ml,ed}.{key,pub}` idempotently. (If using `runnerIdFile`, ensure the file exists before starting the unit since systemd resolves `LoadCredential` before `ExecStartPre`.)
-2. Read the public keys as root (`sudo cat /var/lib/berrit-runner/sandbox/keys/ml.pub` and `ed.pub`) and register them in Berrit.
-3. Update `runnerId` (or write the UUID into `runnerIdFile`), rebuild, and restart `berrit-runner-sandbox.service`.
-
 **Systemd hardening**
 
 - Each enabled instance gets its own unprivileged system user and `0700` `StateDirectory` (`/var/lib/berrit-runner/<name>`, `UMask = "0077"`).
@@ -178,9 +173,8 @@ Instance names `<name>` must match `^[a-z0-9][a-z0-9_-]*$` and be at most 17 cha
 | `serverUrl` | `singleLineStr` | `"https://app.berrit.dev"` | Base URL of the Berrit server (`https://` or `http://`). |
 | `runnerId` | `nullOr singleLineStr` | `null` | Registered runner UUID (mutually exclusive with `runnerIdFile`; unique across enabled instances). |
 | `runnerIdFile` | `nullOr singleLineStr` | `null` | Absolute runtime path outside `/nix/store` containing the runner UUID (`LoadCredential`). |
-| `mlDsaKeyFile` | `nullOr singleLineStr` | `null` | Absolute runtime path outside `/nix/store` to the ML-DSA-65 PKCS#8 private key PEM (`LoadCredential`). Must be `null` when `autoGenerateKeys = true`. |
-| `ed25519KeyFile` | `nullOr singleLineStr` | `null` | Absolute runtime path outside `/nix/store` to the Ed25519 PKCS#8 private key PEM (`LoadCredential`). Must be `null` when `autoGenerateKeys = true`. |
-| `autoGenerateKeys` | `bool` | `false` | Run `keygen --if-missing` in `ExecStartPre` into `/var/lib/berrit-runner/<name>/keys`. Mutually exclusive with `mlDsaKeyFile`/`ed25519KeyFile`. |
+| `mlDsaKeyFile` | `singleLineStr` | *(required)* | Absolute runtime path outside `/nix/store` to the ML-DSA-65 PKCS#8 private key PEM (loaded via systemd `LoadCredential`). |
+| `ed25519KeyFile` | `singleLineStr` | *(required)* | Absolute runtime path outside `/nix/store` to the Ed25519 PKCS#8 private key PEM (loaded via systemd `LoadCredential`). |
 | `capacity` | `int` (`1..=100`) | `1` | Maximum concurrent jobs. Must be `1` when `ephemeral = true`. |
 | `ephemeral` | `bool` | `false` | Run a single job and exit cleanly (`Restart = "no"`). Requires `capacity = 1` and API/operator registration with `"ephemeral": true`. |
 | `heartbeatSeconds` | `int` (`1..=30`) | `15` | Heartbeat and cancellation-poll interval in seconds. |

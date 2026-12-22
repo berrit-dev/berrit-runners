@@ -146,37 +146,26 @@ let
         };
 
         mlDsaKeyFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.singleLineStr;
-          default = null;
+          type = lib.types.singleLineStr;
           example = "/run/secrets/berrit-ml.key";
           description = ''
             Absolute runtime path to the ML-DSA-65 PKCS#8 private key PEM file
             (loaded securely via systemd `LoadCredential`). NEVER pass a Nix path
             literal (e.g. `./ml.key`), which would copy the secret into the
-            world-readable Nix store. Must be null when `autoGenerateKeys = true`.
+            world-readable Nix store. Must NOT be inside `/nix/store` or contain
+            empty/`.`/`..` segments, whitespace, control characters, `%`, or `\`.
           '';
         };
 
         ed25519KeyFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.singleLineStr;
-          default = null;
+          type = lib.types.singleLineStr;
           example = "/run/secrets/berrit-ed.key";
           description = ''
             Absolute runtime path to the Ed25519 PKCS#8 private key PEM file
             (loaded securely via systemd `LoadCredential`). NEVER pass a Nix path
             literal (e.g. `./ed.key`), which would copy the secret into the
-            world-readable Nix store. Must be null when `autoGenerateKeys = true`.
-          '';
-        };
-
-        autoGenerateKeys = lib.mkOption {
-          type = lib.types.bool;
-          default = false;
-          description = ''
-            When `true`, runs `berrit-runner keygen --if-missing` in `ExecStartPre`
-            to generate `0600` private keys and `0644` public keys under
-            `/var/lib/berrit-runner/<name>/keys`. Mutually exclusive with setting
-            `mlDsaKeyFile` and `ed25519KeyFile`.
+            world-readable Nix store. Must NOT be inside `/nix/store` or contain
+            empty/`.`/`..` segments, whitespace, control characters, `%`, or `\`.
           '';
         };
 
@@ -402,23 +391,11 @@ in
               message = "services.berrit-runner.instances.${name}: `runnerId` must be a valid UUID.";
             }
             {
-              assertion =
-                if cfg.autoGenerateKeys then
-                  cfg.mlDsaKeyFile == null && cfg.ed25519KeyFile == null
-                else
-                  cfg.mlDsaKeyFile != null && cfg.ed25519KeyFile != null;
-              message =
-                if cfg.autoGenerateKeys then
-                  "services.berrit-runner.instances.${name}: `mlDsaKeyFile` and `ed25519KeyFile` must be null when `autoGenerateKeys = true`."
-                else
-                  "services.berrit-runner.instances.${name}: both `mlDsaKeyFile` and `ed25519KeyFile` must be set when `autoGenerateKeys = false`.";
-            }
-            {
-              assertion = cfg.mlDsaKeyFile == null || isSafeCredentialPath cfg.mlDsaKeyFile;
+              assertion = isSafeCredentialPath cfg.mlDsaKeyFile;
               message = "services.berrit-runner.instances.${name}: `mlDsaKeyFile` must be a normalized absolute path outside ${storeDir} with no empty/`.`/`..` segments, whitespace, control characters, `%`, or `\\` to avoid leaking private keys into the world-readable Nix store or breaking systemd LoadCredential.";
             }
             {
-              assertion = cfg.ed25519KeyFile == null || isSafeCredentialPath cfg.ed25519KeyFile;
+              assertion = isSafeCredentialPath cfg.ed25519KeyFile;
               message = "services.berrit-runner.instances.${name}: `ed25519KeyFile` must be a normalized absolute path outside ${storeDir} with no empty/`.`/`..` segments, whitespace, control characters, `%`, or `\\` to avoid leaking private keys into the world-readable Nix store or breaking systemd LoadCredential.";
             }
             {
@@ -461,7 +438,7 @@ in
       ++ [
         {
           assertion = duplicateUsers == [ ];
-          message = "services.berrit-runner.instances: every enabled instance must use a unique `user` to isolate `0700` state directories and private keys (duplicates: ${lib.concatStringsSep "; " duplicateUsers}).";
+          message = "services.berrit-runner.instances: every enabled instance must use a unique `user` to isolate `0700` state directories and job workspaces (duplicates: ${lib.concatStringsSep "; " duplicateUsers}).";
         }
         {
           assertion = duplicateRunnerIds == [ ];
@@ -499,29 +476,6 @@ in
       name: cfg:
       let
         configFile = mkConfigFile name cfg;
-        credentials =
-          lib.optionals (!cfg.autoGenerateKeys) [
-            "ml-dsa-key:${cfg.mlDsaKeyFile}"
-            "ed25519-key:${cfg.ed25519KeyFile}"
-          ]
-          ++ lib.optionals (cfg.runnerIdFile != null) [
-            "runner-id:${cfg.runnerIdFile}"
-          ];
-        keyArgs =
-          if cfg.autoGenerateKeys then
-            [
-              "--ml-dsa-key-file"
-              "/var/lib/berrit-runner/${name}/keys/ml.key"
-              "--ed25519-key-file"
-              "/var/lib/berrit-runner/${name}/keys/ed.key"
-            ]
-          else
-            [
-              "--ml-dsa-key-file"
-              "%d/ml-dsa-key"
-              "--ed25519-key-file"
-              "%d/ed25519-key"
-            ];
         runnerIdArgs = lib.optionals (cfg.runnerIdFile != null) [
           "--runner-id-file"
           "%d/runner-id"
@@ -568,14 +522,24 @@ in
           StateDirectoryMode = "0700";
           UMask = "0077";
           WorkingDirectory = "/var/lib/berrit-runner/${name}";
+          LoadCredential = [
+            "ml-dsa-key:${cfg.mlDsaKeyFile}"
+            "ed25519-key:${cfg.ed25519KeyFile}"
+          ]
+          ++ lib.optionals (cfg.runnerIdFile != null) [
+            "runner-id:${cfg.runnerIdFile}"
+          ];
           ExecStart = lib.concatStringsSep " " (
             [
               "${lib.getExe cfg.package}"
               "run"
               "--config"
               "${configFile}"
+              "--ml-dsa-key-file"
+              "%d/ml-dsa-key"
+              "--ed25519-key-file"
+              "%d/ed25519-key"
             ]
-            ++ keyArgs
             ++ runnerIdArgs
           );
           Restart = if cfg.ephemeral then "no" else "on-failure";
@@ -617,12 +581,6 @@ in
             cfg.isolation.mode == "bubblewrap" && !cfg.isolation.bubblewrap.shareNet
           ) "AF_NETLINK";
           SystemCallArchitectures = "native";
-        }
-        // lib.optionalAttrs cfg.autoGenerateKeys {
-          ExecStartPre = "${lib.getExe cfg.package} keygen --output-dir /var/lib/berrit-runner/${name}/keys --if-missing";
-        }
-        // lib.optionalAttrs (credentials != [ ]) {
-          LoadCredential = credentials;
         };
       }
     ) validNameInstances;

@@ -625,7 +625,10 @@ pkgs.runCommand "berrit-runner-oci-image-check"
           done
           test -d "$unpack/nix/var/nix/daemon-socket"
           test -z "$(ls -A "$unpack/nix/var/nix/daemon-socket")"
-          if grep -E '^\./nix(/|$)' "$names" | grep -Evq '^\./nix(|/var|/var/nix|/var/nix/daemon-socket)$'; then
+          if ! awk '
+            /^\.\/nix(\/|$)/ && !/^\.\/nix(\/var|\/var\/nix|\/var\/nix\/daemon-socket)?$/ { bad = 1 }
+            END { exit(bad ? 1 : 0) }
+          ' "$names"; then
             echo "ASSERTION FAILED: unexpected extra ./nix/* entry in $label customisation layer" >&2
             grep -E '^\./nix(/|$)' "$names" >&2
             exit 1
@@ -675,9 +678,11 @@ pkgs.runCommand "berrit-runner-oci-image-check"
     assert_bin_absent "$minimal_cfg" "sqlite3" "oci-image-minimal"
 
     # Also ensure nix/direnv/devenv derivations are absent from oci-image-minimal store layers.
-    if jq -r '.store_layers[][]' "${oci-image-minimal.conf}" | grep -Eq "(${storeDir}/[a-z0-9]+-(nix|direnv|devenv)-[0-9])"; then
+    if ! jq -e --arg pattern "${storeDir}/[a-z0-9]+-(nix|direnv|devenv)-[0-9]" \
+      '[.store_layers[][]] | all(test($pattern) | not)' "${oci-image-minimal.conf}" >/dev/null; then
       echo "ASSERTION FAILED: unexpected nix/direnv/devenv store path in oci-image-minimal" >&2
-      jq -r '.store_layers[][]' "${oci-image-minimal.conf}" | grep -E "(${storeDir}/[a-z0-9]+-(nix|direnv|devenv)-[0-9])" >&2
+      jq -r --arg pattern "${storeDir}/[a-z0-9]+-(nix|direnv|devenv)-[0-9]" \
+        '.store_layers[][] | select(test($pattern))' "${oci-image-minimal.conf}" >&2
       exit 1
     fi
     verify_customisation_layer "${oci-image-minimal.conf}" "1000/1000" "1000" "1000" "runner" "runner" "0" "1" "minimal"
@@ -717,16 +722,21 @@ pkgs.runCommand "berrit-runner-oci-image-check"
     assert_bin_absent "${overriddenNoDevenv.conf}" "sqlite3" "overriddenNoDevenv"
     verify_customisation_layer "${overriddenNoDevenv.conf}" "1000/1000" "1000" "1000" "runner" "runner" "1" "1" "overridden"
     assert_path_in_store_layers "${overriddenNoDevenv.conf}" "overridden"
-    if jq -r '.store_layers[][]' "${overriddenNoDevenv.conf}" | grep -Eq "(${storeDir}/[a-z0-9]+-devenv-[0-9])"; then
+    if ! jq -e --arg pattern "${storeDir}/[a-z0-9]+-devenv-[0-9]" \
+      '[.store_layers[][]] | all(test($pattern) | not)' "${overriddenNoDevenv.conf}" >/dev/null; then
       echo "ASSERTION FAILED: unexpected devenv store path in overriddenNoDevenv" >&2
+      jq -r --arg pattern "${storeDir}/[a-z0-9]+-devenv-[0-9]" \
+        '.store_layers[][] | select(test($pattern))' "${overriddenNoDevenv.conf}" >&2
       exit 1
     fi
     # Verify multi-output extraPackages (jq) only pulls its bin output (matching lib.makeBinPath), not default out.
-    jq -r '.store_layers[][]' "${overriddenNoDevenv.conf}" | grep -Fxq "${lib.getBin pkgs.jq}" || {
+    jq -e --arg target "${lib.getBin pkgs.jq}" \
+      '[.store_layers[][]] | index($target) != null' "${overriddenNoDevenv.conf}" >/dev/null || {
       echo "ASSERTION FAILED: jq bin output missing from overriddenNoDevenv store_layers" >&2
       exit 1
     }
-    if [ "${pkgs.jq}" != "${lib.getBin pkgs.jq}" ] && jq -r '.store_layers[][]' "${overriddenNoDevenv.conf}" | grep -Fxq "${pkgs.jq}"; then
+    if [ "${pkgs.jq}" != "${lib.getBin pkgs.jq}" ] && ! jq -e --arg target "${pkgs.jq}" \
+      '[.store_layers[][]] | index($target) == null' "${overriddenNoDevenv.conf}" >/dev/null; then
       echo "ASSERTION FAILED: non-bin jq out output unexpectedly pulled into overriddenNoDevenv store_layers" >&2
       exit 1
     fi
@@ -741,7 +751,8 @@ pkgs.runCommand "berrit-runner-oci-image-check"
     assert_bin_absent "${customIdentityImage.conf}" "bwrap" "customIdentityImage"
     verify_customisation_layer "${customIdentityImage.conf}" "2001/2002" "2001" "2002" "ci_worker" "ci_group" "0" "0" "custom"
     assert_path_in_store_layers "${customIdentityImage.conf}" "custom"
-    if jq -r '.store_layers[][]' "${customIdentityImage.conf}" | grep -Fxq "${extraEnvTestFile}"; then
+    if ! jq -e --arg target "${extraEnvTestFile}" \
+      '[.store_layers[][]] | index($target) == null' "${customIdentityImage.conf}" >/dev/null; then
       echo "ASSERTION FAILED: context-carrying version leaked extraEnvTestFile into customIdentityImage store_layers" >&2
       exit 1
     fi

@@ -148,6 +148,26 @@ let
     };
   };
 
+  extraBindsEval = evalNixos {
+    services.berrit-runner.instances.binds = {
+      package = stubPkg;
+      runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819207";
+      mlDsaKeyFile = "/run/secrets/binds/ml.key";
+      ed25519KeyFile = "/run/secrets/binds/ed.key";
+      isolation = {
+        mode = "bubblewrap";
+        bubblewrap.extraRoBinds = [
+          "/opt/tools"
+          "/workspace2"
+          "/tmp/shared"
+          "/run/berrit-git-objects2"
+          "/nix"
+          "/nix/store-extra"
+        ];
+      };
+    };
+  };
+
   dupImportEval = evalNixosWithModules [
     nixosModule
     (
@@ -386,6 +406,10 @@ let
         noNixEval.config.systemd.services."berrit-runner-nonix".path
       )
     ) "nix.enable = false must default bindNixDaemon = false and omit nix package/daemon wiring")
+    # Valid non-reserved extraRoBinds including lookalikes and strict /tmp/* subpaths
+    (lib.assertMsg (failedAssertions extraBindsEval == [ ])
+      "valid extraRoBinds (`/opt/tools`, `/workspace2`, `/tmp/shared`, `/run/berrit-git-objects2`, `/nix`, `/nix/store-extra`) must be accepted, got: ${builtins.toJSON (failedAssertions extraBindsEval)}"
+    )
     # duplicate module import deduplication via key = "berrit-runner"
     (lib.assertMsg (
       failedAssertions dupImportEval == [ ] && dupImportEval.config.systemd.services ? "berrit-runner-dup"
@@ -593,7 +617,7 @@ let
         };
       };
     })
-    (assertHasFailure "extraRoBinds traversal" "without `..` components" {
+    (assertHasFailure "extraRoBinds traversal" "reserved sandbox mountpoints" {
       services.berrit-runner.instances.bad = {
         package = stubPkg;
         runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
@@ -605,6 +629,48 @@ let
         };
       };
     })
+  ]
+  ++ (map
+    (
+      badBind:
+      assertHasFailure "extraRoBinds rejects ${builtins.toJSON badBind}" "reserved sandbox mountpoints" {
+        services.berrit-runner.instances.bad = {
+          package = stubPkg;
+          runnerId = "0193b4c8-7f2e-7a51-9c3d-5e6f70819201";
+          mlDsaKeyFile = "/run/secrets/ml.key";
+          ed25519KeyFile = "/run/secrets/ed.key";
+          isolation = {
+            mode = "bubblewrap";
+            bubblewrap.extraRoBinds = [ badBind ];
+          };
+        };
+      }
+    )
+    [
+      ""
+      "relative/path"
+      "/"
+      "//"
+      "/etc/ssl/"
+      "/etc//ssl"
+      "/etc/./ssl"
+      "/opt/bad\tpath"
+      "/workspace"
+      "/workspace/sub"
+      "/run/berrit-git-objects"
+      "/run/berrit-git-objects/sub"
+      "/tmp"
+      "/proc"
+      "/proc/self"
+      "/dev"
+      "/dev/shm"
+      "/nix/store"
+      "/nix/store/abc-foo"
+      "/nix/var/nix/daemon-socket"
+      "/nix/var/nix/daemon-socket/socket"
+    ]
+  )
+  ++ [
     (assertHasFailure "user = root rejected" "non-root Unix username" {
       services.berrit-runner.instances.bad = {
         package = stubPkg;

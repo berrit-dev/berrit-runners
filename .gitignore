@@ -1,4 +1,5 @@
 target/
+.cargo-cache/
 .env
 # devenv and direnv state
 .devenv*

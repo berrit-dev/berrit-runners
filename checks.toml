@@ -4,6 +4,6 @@ on = ["train"]
 paths = ["**"]
 required = true
 timeout = "1h"
-run = "just check && nix flake check"
+run = "CARGO_HOME=\"$PWD/.cargo-cache\" just check && nix flake check"
 labels = ["venus"]
-cache = ["target"]
+cache = [".cargo-cache", "target", "fuzz/target"]

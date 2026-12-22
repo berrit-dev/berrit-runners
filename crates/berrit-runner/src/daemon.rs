@@ -76,8 +76,8 @@ where
         })?;
     }
 
-    // Sweep any stale `<state_dir>/work/job-*` directories left behind by a prior crash before
-    // starting any new jobs.
+    // Sweep any stale `<state_dir>/work/job-*` and `<state_dir>/work/slot-*` directories left
+    // behind by a prior crash before starting any new jobs.
     sweep_stale_workdirs(&config.state_dir).await;
 
     let http = RunnerHttpClient::new(config.server_url.clone())
@@ -209,7 +209,7 @@ where
                         poll_error_attempt = 0;
                         let job_id = job.id;
                         match slots.poll_returned_job(job_id) {
-                            Ok(()) => {
+                            Ok(slot_idx) => {
                                 // Mark both repo and cache scopes active BEFORE spawning the task
                                 // so eviction can never race between spawn and execution start.
                                 let active_guard = locks.mark_active(&[
@@ -219,8 +219,13 @@ where
                                 let exec = executor.clone();
                                 let abort_rx = force_abort_rx.clone();
                                 let handle = job_tasks.spawn(async move {
-                                    let outcome =
-                                        Box::pin(exec.execute(*job, abort_rx, active_guard)).await;
+                                    let outcome = Box::pin(exec.execute(
+                                        *job,
+                                        slot_idx,
+                                        abort_rx,
+                                        active_guard,
+                                    ))
+                                    .await;
                                     (job_id, outcome)
                                 });
                                 task_jobs.insert(handle.id(), job_id);
@@ -488,7 +493,7 @@ fn sweep_stale_workdirs_sync(work_base: &Path) -> usize {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with("job-") {
+        if !name_str.starts_with("job-") && !name_str.starts_with("slot-") {
             continue;
         }
         let path = entry.path();
@@ -628,7 +633,8 @@ mod tests {
     async fn panicked_job_task_frees_slot_tracker_slot() {
         let mut slots = SlotTracker::new(Capacity::ONE, false).unwrap();
         slots.begin_poll().unwrap();
-        slots.poll_returned_job(77).unwrap();
+        assert_eq!(slots.poll_returned_job(77), Ok(0));
+        assert_eq!(slots.slot_of(77), Some(0));
         assert_eq!(slots.running_count(), 1);
         assert!(!slots.can_poll());
 
@@ -647,26 +653,40 @@ mod tests {
         handle_joined_job(joined, &mut task_jobs, &mut slots, false);
 
         assert_eq!(slots.running_count(), 0);
+        assert_eq!(slots.slot_of(77), None);
         assert!(slots.can_poll());
         assert!(task_jobs.is_empty());
     }
 
     #[test]
-    fn startup_sweep_removes_stale_readonly_job_workdirs() {
+    fn startup_sweep_removes_stale_readonly_job_and_slot_workdirs() {
         let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_keep = outside.path().join("must-survive.txt");
+        fs::write(&outside_keep, "keep").unwrap();
+
         let work_dir = dir.path().join("work");
-        let stale = work_dir.join("job-42-deadbeef/repo/ro");
+        let stale_job = work_dir.join("job-42-deadbeef/repo/ro");
+        let stale_slot = work_dir.join("slot-0/repo/ro");
         let keep = work_dir.join("other-metadata");
-        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&stale_job).unwrap();
+        fs::create_dir_all(&stale_slot).unwrap();
         fs::create_dir_all(&keep).unwrap();
-        let ro_file = stale.join("file.txt");
-        fs::write(&ro_file, "readonly").unwrap();
-        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
-        fs::set_permissions(&stale, fs::Permissions::from_mode(0o555)).unwrap();
+
+        for ro_dir in [&stale_job, &stale_slot] {
+            let ro_file = ro_dir.join("file.txt");
+            fs::write(&ro_file, "readonly").unwrap();
+            fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+            fs::set_permissions(ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        std::os::unix::fs::symlink(outside.path(), work_dir.join("slot-1")).unwrap();
 
         let removed = sweep_stale_workdirs_sync(&work_dir);
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 3);
         assert!(!work_dir.join("job-42-deadbeef").exists());
+        assert!(!work_dir.join("slot-0").exists());
+        assert!(fs::symlink_metadata(work_dir.join("slot-1")).is_err());
         assert!(keep.exists());
+        assert_eq!(fs::read_to_string(&outside_keep).unwrap(), "keep");
     }
 }

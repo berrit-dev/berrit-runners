@@ -41,7 +41,24 @@ let
     && path != storeDir
     && !(lib.hasPrefix "${storeDir}/" path);
 
-  isValidBindPath = path: lib.hasPrefix "/" path && !(lib.elem ".." (lib.splitString "/" path));
+  hasMountPrefix = prefix: path: path == prefix || lib.hasPrefix "${prefix}/" path;
+
+  isValidBindPath =
+    path:
+    let
+      segments = lib.splitString "/" (lib.removePrefix "/" path);
+    in
+    lib.hasPrefix "/" path
+    && path != "/"
+    && builtins.match "^[^[:cntrl:]]+$" path != null
+    && !(builtins.any (seg: seg == "" || seg == "." || seg == "..") segments)
+    && !(hasMountPrefix "/proc" path)
+    && !(hasMountPrefix "/dev" path)
+    && path != "/tmp"
+    && !(hasMountPrefix "/workspace" path)
+    && !(hasMountPrefix "/run/berrit-git-objects" path)
+    && !(hasMountPrefix "/nix/store" path)
+    && !(hasMountPrefix "/nix/var/nix/daemon-socket" path);
 
   duplicateUsers =
     let
@@ -281,7 +298,13 @@ let
             extraRoBinds = lib.mkOption {
               type = lib.types.listOf lib.types.singleLineStr;
               default = [ ];
-              description = "Additional absolute host paths mounted read-only inside Bubblewrap sandboxes.";
+              description = ''
+                Additional normalized absolute host paths mounted read-only inside
+                Bubblewrap sandboxes. Must not contain empty/trailing `/` segments, `.`
+                or `..` components, or ASCII control characters, and must not target
+                reserved sandbox mountpoints (`/`, `/proc`, `/dev`, `/tmp`, `/workspace`,
+                `/run/berrit-git-objects`, `/nix/store`, `/nix/var/nix/daemon-socket`).
+              '';
             };
           };
         };
@@ -422,7 +445,7 @@ in
             }
             {
               assertion = lib.all isValidBindPath cfg.isolation.bubblewrap.extraRoBinds;
-              message = "services.berrit-runner.instances.${name}: every entry in `isolation.bubblewrap.extraRoBinds` must be an absolute path without `..` components.";
+              message = "services.berrit-runner.instances.${name}: every entry in `isolation.bubblewrap.extraRoBinds` must be a normalized absolute path with no empty/trailing `/` segments, `.` or `..` components, or control characters, and must not target reserved sandbox mountpoints (`/`, `/proc`, `/dev`, `/tmp`, `/workspace`, `/run/berrit-git-objects`, `/nix/store`, `/nix/var/nix/daemon-socket`).";
             }
             {
               assertion = !(cfg.extraEnvironment ? PATH);

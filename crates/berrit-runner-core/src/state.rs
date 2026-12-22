@@ -175,10 +175,17 @@ enum SlotLifecycle {
 
 /// Deterministic concurrency, single-flight poll, ephemeral, and shutdown slot tracker backed
 /// by a fixed-size stack array of up to `MAX` running job slots (zero heap allocations).
+///
+/// Each active job is assigned a deterministic, exclusive slot index in `0..capacity` (always
+/// choosing the lowest free index) that remains fixed until [`Self::finish_job`] releases it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SlotTrackerCore<const MAX: usize> {
     capacity: Capacity,
     lifecycle: SlotLifecycle,
+    /// Fixed slot occupancy table for indices `0..capacity.as_usize()`.
+    /// `slots[slot_idx] == Some(job_id)` iff slot `slot_idx` is exclusively owned by `job_id`.
+    /// Entries at indices `>= capacity.as_usize()` are always `None`.
+    slots: [Option<i64>; MAX],
     /// Active running job IDs in `running[..running_len]`; unused tail entries are always `0`.
     running: [i64; MAX],
     running_len: usize,
@@ -198,6 +205,7 @@ impl<const MAX: usize> fmt::Debug for SlotTrackerCore<MAX> {
         f.debug_struct("SlotTrackerCore")
             .field("capacity", &self.capacity)
             .field("lifecycle", &self.lifecycle)
+            .field("slots", &&self.slots[..self.capacity.as_usize()])
             .field("running", &&self.running[..self.running_len])
             .field("poll_in_flight", &self.poll_in_flight)
             .field("shutting_down", &self.shutting_down)
@@ -233,6 +241,7 @@ impl<const MAX: usize> SlotTrackerCore<MAX> {
         Ok(Self {
             capacity,
             lifecycle,
+            slots: [None; MAX],
             running: [0; MAX],
             running_len: 0,
             poll_in_flight: false,
@@ -254,6 +263,7 @@ impl<const MAX: usize> SlotTrackerCore<MAX> {
         Self {
             capacity,
             lifecycle: SlotLifecycle::Persistent,
+            slots: [None; MAX],
             running: [0; MAX],
             running_len: 0,
             poll_in_flight: false,
@@ -270,6 +280,7 @@ impl<const MAX: usize> SlotTrackerCore<MAX> {
         Self {
             capacity: Capacity::ONE,
             lifecycle: SlotLifecycle::EphemeralActive,
+            slots: [None; MAX],
             running: [0; MAX],
             running_len: 0,
             poll_in_flight: false,
@@ -319,17 +330,36 @@ impl<const MAX: usize> SlotTrackerCore<MAX> {
         &self.running[..self.running_len]
     }
 
-    /// Returns `true` iff `job_id` is currently running on this runner.
+    /// Returns the exclusive slot index (`0..capacity`) assigned to `job_id`, if it is currently
+    /// running on this runner.
     #[must_use]
-    pub fn contains_job(&self, job_id: i64) -> bool {
+    pub fn slot_of(&self, job_id: i64) -> Option<usize> {
+        let cap = self.capacity.as_usize();
         let mut i = 0;
-        while i < self.running_len {
-            if self.running[i] == job_id {
-                return true;
+        while i < cap && i < MAX {
+            if self.slots[i] == Some(job_id) {
+                return Some(i);
             }
             i += 1;
         }
-        false
+        None
+    }
+
+    /// Returns the active job ID currently occupying `slot_idx`, or `None` if `slot_idx` is
+    /// vacant or outside `0..capacity`.
+    #[must_use]
+    pub const fn job_in_slot(&self, slot_idx: usize) -> Option<i64> {
+        if slot_idx < self.capacity.as_usize() && slot_idx < MAX {
+            self.slots[slot_idx]
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff `job_id` is currently running on this runner.
+    #[must_use]
+    pub fn contains_job(&self, job_id: i64) -> bool {
+        self.slot_of(job_id).is_some()
     }
 
     /// Returns `true` iff the runner is permitted to start a new `/next` poll right now.
@@ -373,17 +403,19 @@ impl<const MAX: usize> SlotTrackerCore<MAX> {
         self.poll_returned_idle()
     }
 
-    /// Records that the in-flight `/next` poll returned `job_id`, reserving a slot for it.
+    /// Records that the in-flight `/next` poll returned `job_id`, reserving and returning the
+    /// lowest free deterministic slot index in `0..capacity`.
     ///
     /// # Errors
     /// Returns [`StateError`] if no poll was in flight, the runner is at capacity, or `job_id`
     /// is already running.
-    pub fn poll_returned_job(&mut self, job_id: i64) -> Result<(), StateError> {
+    pub fn poll_returned_job(&mut self, job_id: i64) -> Result<usize, StateError> {
         if !self.poll_in_flight {
             return Err(StateError::NoPollInFlight);
         }
         self.poll_in_flight = false;
-        if self.running_len >= self.capacity.as_usize() || self.running_len >= MAX {
+        let cap = self.capacity.as_usize();
+        if self.running_len >= cap || self.running_len >= MAX {
             return Err(StateError::AtCapacity {
                 capacity: self.capacity.get(),
             });
@@ -391,35 +423,51 @@ impl<const MAX: usize> SlotTrackerCore<MAX> {
         if self.contains_job(job_id) {
             return Err(StateError::DuplicateJob { job_id });
         }
-        self.running[self.running_len] = job_id;
-        self.running_len += 1;
-        Ok(())
-    }
-
-    /// Marks `job_id` as completed, freeing its slot (and concluding an ephemeral runner).
-    ///
-    /// # Errors
-    /// Returns [`StateError::UnknownJob`] if `job_id` is not currently running.
-    pub fn finish_job(&mut self, job_id: i64) -> Result<(), StateError> {
-        let mut found = None;
+        let mut free_slot = None;
         let mut i = 0;
-        while i < self.running_len {
-            if self.running[i] == job_id {
-                found = Some(i);
+        while i < cap && i < MAX {
+            if self.slots[i].is_none() {
+                free_slot = Some(i);
                 break;
             }
             i += 1;
         }
-        let Some(pos) = found else {
+        let Some(slot_idx) = free_slot else {
+            return Err(StateError::AtCapacity {
+                capacity: self.capacity.get(),
+            });
+        };
+        self.slots[slot_idx] = Some(job_id);
+        self.running[self.running_len] = job_id;
+        self.running_len += 1;
+        Ok(slot_idx)
+    }
+
+    /// Marks `job_id` as completed, freeing and returning its slot index (and concluding an
+    /// ephemeral runner).
+    ///
+    /// # Errors
+    /// Returns [`StateError::UnknownJob`] if `job_id` is not currently running.
+    pub fn finish_job(&mut self, job_id: i64) -> Result<usize, StateError> {
+        let Some(slot_idx) = self.slot_of(job_id) else {
             return Err(StateError::UnknownJob { job_id });
         };
-        self.running_len -= 1;
-        self.running[pos] = self.running[self.running_len];
-        self.running[self.running_len] = 0;
+        self.slots[slot_idx] = None;
+
+        let mut i = 0;
+        while i < self.running_len {
+            if self.running[i] == job_id {
+                self.running_len -= 1;
+                self.running[i] = self.running[self.running_len];
+                self.running[self.running_len] = 0;
+                break;
+            }
+            i += 1;
+        }
         if matches!(self.lifecycle, SlotLifecycle::EphemeralActive) {
             self.lifecycle = SlotLifecycle::EphemeralCompleted;
         }
-        Ok(())
+        Ok(slot_idx)
     }
 
     /// Requests graceful shutdown: stops new polling while allowing running jobs to drain.
@@ -765,7 +813,8 @@ mod proofs {
     use super::*;
 
     /// Proves `SlotTrackerCore<2>` never exceeds capacity, enforces single-flight polling, limits
-    /// ephemeral runners to at most 1 job, and halts new polls upon shutdown (zero heap allocs).
+    /// ephemeral runners to at most 1 job, halts new polls upon shutdown, and maintains exact slot
+    /// exclusivity and bounds (zero heap allocs).
     #[kani::proof]
     #[kani::unwind(6)]
     fn slot_tracker_never_exceeds_capacity_or_double_polls() {
@@ -814,7 +863,13 @@ mod proofs {
                         assert!(res == Err(StateError::DuplicateJob { job_id }));
                         assert!(!tracker.is_poll_in_flight());
                     } else {
-                        assert!(res.is_ok());
+                        let slot_idx = res.unwrap();
+                        assert!(slot_idx < cap.as_usize());
+                        if cap.as_usize() == 1 {
+                            assert!(slot_idx == 0);
+                        }
+                        assert!(tracker.slot_of(job_id) == Some(slot_idx));
+                        assert!(tracker.job_in_slot(slot_idx) == Some(job_id));
                         assert!(!tracker.is_poll_in_flight());
                         jobs_started += 1;
                     }
@@ -822,7 +877,19 @@ mod proofs {
                 3 => {
                     let finish_id: u8 = kani::any();
                     kani::assume(finish_id < 3);
-                    let _ = tracker.finish_job(i64::from(finish_id));
+                    let id = i64::from(finish_id);
+                    let prev_slot = tracker.slot_of(id);
+                    let res = tracker.finish_job(id);
+                    match prev_slot {
+                        Some(slot_idx) => {
+                            assert!(res == Ok(slot_idx));
+                            assert!(tracker.slot_of(id).is_none());
+                            assert!(tracker.job_in_slot(slot_idx).is_none());
+                        }
+                        None => {
+                            assert!(res == Err(StateError::UnknownJob { job_id: id }));
+                        }
+                    }
                 }
                 4 => {
                     tracker.request_shutdown();
@@ -834,6 +901,7 @@ mod proofs {
 
             // Core invariants checked after every single step
             assert!(tracker.running_count() <= cap.as_usize());
+            assert!(tracker.job_in_slot(cap.as_usize()).is_none());
             if tracker.is_poll_in_flight()
                 || tracker.running_count() == cap.as_usize()
                 || tracker.is_shutting_down()
@@ -844,6 +912,115 @@ mod proofs {
             if ephemeral {
                 assert!(jobs_started <= 1);
             }
+        }
+    }
+
+    /// Proves `SlotTrackerCore<3>` deterministically assigns the lowest free slot index in
+    /// `0..capacity`, preserves active job slot stability across sibling acquisitions/releases,
+    /// guarantees uniqueness of slot indices across all concurrent jobs, and reuses freed slots.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn slot_tracker_lowest_slot_reuse_and_exclusivity() {
+        let cap_raw: u8 = kani::any();
+        kani::assume((1..=3).contains(&cap_raw));
+        let cap = Capacity::new(cap_raw).unwrap();
+        let cap_usize = cap.as_usize();
+        let mut tracker = SlotTrackerCore::<3>::persistent(cap);
+
+        for _step in 0..5_i64 {
+            let op: u8 = kani::any();
+            kani::assume(op < 2);
+
+            let prev_slots = [
+                tracker.job_in_slot(0),
+                tracker.job_in_slot(1),
+                tracker.job_in_slot(2),
+            ];
+
+            if op == 0 {
+                // Acquire a fresh job if capacity permits.
+                if tracker.can_poll() {
+                    let job_id_raw: u8 = kani::any();
+                    kani::assume(job_id_raw < 4);
+                    let job_id = i64::from(job_id_raw);
+                    tracker.begin_poll().unwrap();
+                    let was_dup = tracker.contains_job(job_id);
+                    let res = tracker.poll_returned_job(job_id);
+                    if was_dup {
+                        assert!(res == Err(StateError::DuplicateJob { job_id }));
+                    } else {
+                        let assigned = res.unwrap();
+                        assert!(assigned < cap_usize);
+                        if cap_usize == 1 {
+                            assert!(assigned == 0);
+                        }
+                        // Deterministic lowest-free-slot invariant: every lower slot was occupied.
+                        let mut k = 0;
+                        while k < assigned {
+                            assert!(prev_slots[k].is_some());
+                            k += 1;
+                        }
+                        assert!(prev_slots[assigned].is_none());
+                        // Existing active jobs MUST remain in their exact previous slots.
+                        let mut s = 0;
+                        while s < cap_usize {
+                            if let Some(prev_id) = prev_slots[s] {
+                                assert!(tracker.job_in_slot(s) == Some(prev_id));
+                                assert!(tracker.slot_of(prev_id) == Some(s));
+                            }
+                            s += 1;
+                        }
+                        assert!(tracker.job_in_slot(assigned) == Some(job_id));
+                        assert!(tracker.slot_of(job_id) == Some(assigned));
+                    }
+                }
+            } else {
+                // Finish a symbolic job ID.
+                let finish_id_raw: u8 = kani::any();
+                kani::assume(finish_id_raw < 4);
+                let finish_id = i64::from(finish_id_raw);
+                let prev_slot = tracker.slot_of(finish_id);
+                let res = tracker.finish_job(finish_id);
+                match prev_slot {
+                    Some(freed) => {
+                        assert!(res == Ok(freed));
+                        assert!(freed < cap_usize);
+                        assert!(tracker.job_in_slot(freed).is_none());
+                        assert!(tracker.slot_of(finish_id).is_none());
+                        // All other active jobs MUST retain their exact slot indices.
+                        let mut s = 0;
+                        while s < cap_usize {
+                            if s != freed {
+                                assert!(tracker.job_in_slot(s) == prev_slots[s]);
+                            }
+                            s += 1;
+                        }
+                    }
+                    None => {
+                        assert!(res == Err(StateError::UnknownJob { job_id: finish_id }));
+                    }
+                }
+            }
+
+            // Global slot uniqueness, bounds, and count consistency invariants.
+            let mut occupied = 0usize;
+            let mut i = 0usize;
+            while i < 3 {
+                if i >= cap_usize {
+                    assert!(tracker.job_in_slot(i).is_none());
+                } else if let Some(id_i) = tracker.job_in_slot(i) {
+                    occupied += 1;
+                    assert!(tracker.slot_of(id_i) == Some(i));
+                    assert!(tracker.contains_job(id_i));
+                    let mut j = i + 1;
+                    while j < cap_usize {
+                        assert!(tracker.job_in_slot(j) != Some(id_i));
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+            assert!(occupied == tracker.running_count());
         }
     }
 
@@ -1086,10 +1263,54 @@ mod tests {
     // proptest-state-machine #1: SlotTracker
     // -------------------------------------------------------------------------
 
+    #[test]
+    fn slot_tracker_assigns_lowest_free_slot_deterministically_and_preserves_siblings() {
+        // Capacity 1 always assigns slot 0 across sequential jobs.
+        let mut single = SlotTracker::persistent(Capacity::ONE);
+        for job_id in [10_i64, 20, 30] {
+            single.begin_poll().unwrap();
+            assert_eq!(single.poll_returned_job(job_id), Ok(0));
+            assert_eq!(single.slot_of(job_id), Some(0));
+            assert_eq!(single.job_in_slot(0), Some(job_id));
+            assert_eq!(single.job_in_slot(1), None);
+            assert_eq!(single.finish_job(job_id), Ok(0));
+            assert_eq!(single.slot_of(job_id), None);
+            assert_eq!(single.job_in_slot(0), None);
+        }
+
+        // Capacity 3: fill slots 0, 1, 2; release 1 then 0; next acquisitions reuse 0 then 1
+        // while job in slot 2 never moves.
+        let mut multi = SlotTracker::persistent(Capacity::new(3).unwrap());
+        multi.begin_poll().unwrap();
+        assert_eq!(multi.poll_returned_job(100), Ok(0));
+        multi.begin_poll().unwrap();
+        assert_eq!(multi.poll_returned_job(101), Ok(1));
+        multi.begin_poll().unwrap();
+        assert_eq!(multi.poll_returned_job(102), Ok(2));
+
+        assert_eq!(multi.finish_job(101), Ok(1));
+        assert_eq!(multi.slot_of(100), Some(0));
+        assert_eq!(multi.slot_of(101), None);
+        assert_eq!(multi.slot_of(102), Some(2));
+
+        assert_eq!(multi.finish_job(100), Ok(0));
+        assert_eq!(multi.slot_of(102), Some(2));
+
+        multi.begin_poll().unwrap();
+        assert_eq!(multi.poll_returned_job(200), Ok(0));
+        multi.begin_poll().unwrap();
+        assert_eq!(multi.poll_returned_job(201), Ok(1));
+        assert_eq!(multi.slot_of(200), Some(0));
+        assert_eq!(multi.slot_of(201), Some(1));
+        assert_eq!(multi.slot_of(102), Some(2));
+        assert_eq!(multi.job_in_slot(3), None);
+    }
+
     #[derive(Clone, Debug)]
     struct SlotRefState {
         capacity: u8,
         lifecycle: SlotLifecycle,
+        slots: Vec<Option<i64>>,
         running: BTreeSet<i64>,
         poll_in_flight: bool,
         shutting_down: bool,
@@ -1116,6 +1337,7 @@ mod tests {
                 (1u8..=8).prop_map(|capacity| Self {
                     capacity,
                     lifecycle: SlotLifecycle::Persistent,
+                    slots: vec![None; usize::from(capacity)],
                     running: BTreeSet::new(),
                     poll_in_flight: false,
                     shutting_down: false,
@@ -1125,6 +1347,7 @@ mod tests {
                 Just(Self {
                     capacity: 1,
                     lifecycle: SlotLifecycle::EphemeralActive,
+                    slots: vec![None; 1],
                     running: BTreeSet::new(),
                     poll_in_flight: false,
                     shutting_down: false,
@@ -1188,7 +1411,9 @@ mod tests {
                         state.poll_in_flight = false;
                         if state.running.len() < usize::from(state.capacity)
                             && !state.running.contains(&id)
+                            && let Some(free_slot) = state.slots.iter().position(Option::is_none)
                         {
+                            state.slots[free_slot] = Some(id);
                             state.running.insert(id);
                             state.next_job_id += 1;
                             state.total_started += 1;
@@ -1196,10 +1421,13 @@ mod tests {
                     }
                 }
                 SlotTransition::FinishJob(id) => {
-                    if state.running.remove(&id)
-                        && matches!(state.lifecycle, SlotLifecycle::EphemeralActive)
-                    {
-                        state.lifecycle = SlotLifecycle::EphemeralCompleted;
+                    if state.running.remove(&id) {
+                        if let Some(pos) = state.slots.iter().position(|&s| s == Some(id)) {
+                            state.slots[pos] = None;
+                        }
+                        if matches!(state.lifecycle, SlotLifecycle::EphemeralActive) {
+                            state.lifecycle = SlotLifecycle::EphemeralCompleted;
+                        }
                     }
                 }
                 SlotTransition::RequestShutdown => {
@@ -1231,6 +1459,7 @@ mod tests {
             ref_state: &<Self::Reference as ReferenceStateMachine>::State,
             transition: <Self::Reference as ReferenceStateMachine>::Transition,
         ) -> Self::SystemUnderTest {
+            let cap = usize::from(ref_state.capacity);
             match transition {
                 SlotTransition::BeginPoll => {
                     let _ = state.begin_poll();
@@ -1244,7 +1473,8 @@ mod tests {
                 SlotTransition::PollJob(id) => {
                     let was_in_flight = state.is_poll_in_flight();
                     let was_dup = state.contains_job(id);
-                    let was_full = state.running_count() == usize::from(ref_state.capacity);
+                    let was_full = state.running_count() == cap;
+                    let expected_lowest_free = (0..cap).find(|&i| state.job_in_slot(i).is_none());
                     let res = state.poll_returned_job(id);
                     if !was_in_flight {
                         assert_eq!(res, Err(StateError::NoPollInFlight));
@@ -1258,11 +1488,22 @@ mod tests {
                     } else if was_dup {
                         assert_eq!(res, Err(StateError::DuplicateJob { job_id: id }));
                     } else {
-                        assert_eq!(res, Ok(()));
+                        let slot = res.expect("valid poll_returned_job must return a slot index");
+                        assert_eq!(Some(slot), expected_lowest_free);
+                        assert!(slot < cap);
+                        if cap == 1 {
+                            assert_eq!(slot, 0);
+                        }
+                        assert_eq!(state.slot_of(id), Some(slot));
                     }
                 }
                 SlotTransition::FinishJob(id) => {
-                    let _ = state.finish_job(id);
+                    let prev_slot = state.slot_of(id);
+                    let res = state.finish_job(id);
+                    match prev_slot {
+                        Some(slot) => assert_eq!(res, Ok(slot)),
+                        None => assert_eq!(res, Err(StateError::UnknownJob { job_id: id })),
+                    }
                 }
                 SlotTransition::RequestShutdown => {
                     state.request_shutdown();
@@ -1275,7 +1516,21 @@ mod tests {
             assert_eq!(state.is_poll_in_flight(), ref_state.poll_in_flight);
             assert_eq!(state.is_shutting_down(), ref_state.shutting_down);
             assert_eq!(state.is_ephemeral_completed(), ephemeral_done);
-            assert!(state.running_count() <= usize::from(ref_state.capacity));
+            assert!(state.running_count() <= cap);
+            assert_eq!(state.job_in_slot(cap), None);
+            let mut seen_ids = BTreeSet::new();
+            for idx in 0..cap {
+                let actual = state.job_in_slot(idx);
+                assert_eq!(actual, ref_state.slots[idx]);
+                if let Some(job_id) = actual {
+                    assert!(
+                        seen_ids.insert(job_id),
+                        "duplicate job {job_id} across slots"
+                    );
+                    assert_eq!(state.slot_of(job_id), Some(idx));
+                }
+            }
+            assert_eq!(seen_ids.len(), state.running_count());
             if !matches!(ref_state.lifecycle, SlotLifecycle::Persistent) {
                 assert!(ref_state.total_started <= 1);
             }

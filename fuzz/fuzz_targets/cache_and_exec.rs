@@ -9,8 +9,9 @@ use berrit_runner_core::cache::{
     ScopeUsage, check_resolved_containment, plan_evictions, plan_stale_evictions,
 };
 use berrit_runner_core::execution::{
-    BASE_ENV_ALLOWLIST, BubblewrapConfig, IsolationMode, RepoEnv, RepoRootFiles,
-    build_execution_command, build_git_fetch_env, build_job_env, detect_repo_env,
+    BASE_ENV_ALLOWLIST, BWRAP_GIT_OBJECTS_MOUNT, BWRAP_WORKDIR_MOUNT, BubblewrapConfig,
+    IsolationMode, RepoEnv, RepoRootFiles, build_execution_command, build_git_fetch_env,
+    build_job_env, detect_repo_env, validate_bwrap_ro_bind,
 };
 use berrit_runner_core::protocol::{CacheScope, CacheSpec, Job, Trigger};
 use berrit_runner_core::state::utf8_tail_bounded;
@@ -51,6 +52,7 @@ struct CacheExecFuzzInput {
     share_net: bool,
     workdir: String,
     extra_ro_binds: Vec<String>,
+    git_objects_ro_bind: Option<String>,
     run_cmd: String,
     oidc_token: String,
     credential: String,
@@ -323,10 +325,10 @@ fuzz_target!(|input: CacheExecFuzzInput| {
         assert!(direct_dbg.contains("\"BERRIT_OIDC_TOKEN\": \"<redacted>\""));
     }
 
-    // Adversarial workdir & extra_ro_binds paths
+    // Adversarial workdir, git_objects_ro_bind & extra_ro_binds paths
     let is_valid_abs_path = |p: &str| {
         !p.is_empty()
-            && !p.contains('\0')
+            && !p.bytes().any(|b| b.is_ascii_control())
             && p.strip_prefix('/').is_some_and(|rest| {
                 !rest.is_empty() && rest.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
             })
@@ -338,11 +340,23 @@ fuzz_target!(|input: CacheExecFuzzInput| {
             && p != "/dev"
             && !p.starts_with("/dev/")
             && p != "/tmp"
+            && p != BWRAP_WORKDIR_MOUNT
+            && !p.starts_with("/workspace/")
+            && p != BWRAP_GIT_OBJECTS_MOUNT
+            && !p.starts_with("/run/berrit-git-objects/")
+            && p != "/nix/store"
+            && !p.starts_with("/nix/store/")
+            && p != "/nix/var/nix/daemon-socket"
+            && !p.starts_with("/nix/var/nix/daemon-socket/")
     };
     let ro_binds: Vec<String> = input.extra_ro_binds.into_iter().take(8).collect();
+    for p in &ro_binds {
+        assert_eq!(validate_bwrap_ro_bind(p).is_ok(), is_valid_ro_bind(p));
+    }
     if let Ok(cmd) = build_execution_command(
         &IsolationMode::Bubblewrap(BubblewrapConfig {
             extra_ro_binds: ro_binds.clone(),
+            git_objects_ro_bind: input.git_objects_ro_bind.clone(),
             share_net: input.share_net,
             ..BubblewrapConfig::default()
         }),
@@ -352,6 +366,9 @@ fuzz_target!(|input: CacheExecFuzzInput| {
         &job_env,
     ) {
         assert!(is_valid_abs_path(&input.workdir));
+        if let Some(ref src) = input.git_objects_ro_bind {
+            assert!(is_valid_abs_path(src));
+        }
         for p in &ro_binds {
             assert!(is_valid_ro_bind(p));
         }
@@ -385,10 +402,22 @@ fuzz_target!(|input: CacheExecFuzzInput| {
             .expect("--ro-bind /nix/store /nix/store");
         let workdir_idx = bwrap_args
             .windows(3)
-            .rposition(|w| w[0] == "--bind" && w[1] == input.workdir && w[2] == input.workdir)
-            .expect("--bind <workdir> <workdir>");
+            .rposition(|w| w[0] == "--bind" && w[1] == input.workdir && w[2] == BWRAP_WORKDIR_MOUNT)
+            .expect("--bind <workdir> /workspace");
+        let chdir_idx = bwrap_args
+            .windows(2)
+            .rposition(|w| w[0] == "--chdir" && w[1] == BWRAP_WORKDIR_MOUNT)
+            .expect("--chdir /workspace");
         assert!(proc_idx < dev_idx && dev_idx < tmp_idx);
-        assert!(tmp_idx < nix_store_idx && nix_store_idx < workdir_idx);
+        assert!(tmp_idx < nix_store_idx && nix_store_idx < workdir_idx && workdir_idx < chdir_idx);
+        let git_obj_idx = input.git_objects_ro_bind.as_deref().map(|src| {
+            let idx = bwrap_args
+                .windows(3)
+                .position(|w| w[0] == "--ro-bind" && w[1] == src && w[2] == BWRAP_GIT_OBJECTS_MOUNT)
+                .expect("--ro-bind <git_objects> /run/berrit-git-objects");
+            assert!(tmp_idx < idx && idx < nix_store_idx);
+            idx
+        });
         for p in &ro_binds {
             let idx = bwrap_args
                 .windows(3)
@@ -396,6 +425,9 @@ fuzz_target!(|input: CacheExecFuzzInput| {
                 .expect("extra_ro_bind present");
             if p.starts_with("/tmp/") {
                 assert!(tmp_idx < idx && idx < nix_store_idx);
+                if let Some(gi) = git_obj_idx {
+                    assert!(idx < gi);
+                }
             } else {
                 assert!(idx < proc_idx);
             }
@@ -405,7 +437,7 @@ fuzz_target!(|input: CacheExecFuzzInput| {
     }
 
     // Explicitly verify root/dot/reserved mountpoints are always rejected.
-    for bad_workdir in ["/", "/.", "///"] {
+    for bad_workdir in ["/", "/.", "///", "/tmp/\nbad"] {
         assert!(
             build_execution_command(
                 &IsolationMode::Bubblewrap(BubblewrapConfig::default()),
@@ -417,7 +449,20 @@ fuzz_target!(|input: CacheExecFuzzInput| {
             .is_err()
         );
     }
-    for reserved in ["/", "/proc", "/dev", "/tmp"] {
+    for reserved in [
+        "/",
+        "/proc",
+        "/dev",
+        "/dev/shm",
+        "/tmp",
+        BWRAP_WORKDIR_MOUNT,
+        "/workspace/sub",
+        BWRAP_GIT_OBJECTS_MOUNT,
+        "/run/berrit-git-objects/sub",
+        "/nix/store",
+        "/nix/var/nix/daemon-socket",
+    ] {
+        assert!(validate_bwrap_ro_bind(reserved).is_err());
         assert!(
             build_execution_command(
                 &IsolationMode::Bubblewrap(BubblewrapConfig {
@@ -431,6 +476,25 @@ fuzz_target!(|input: CacheExecFuzzInput| {
             )
             .is_err()
         );
+    }
+    for host_objects in [
+        "/workspace/state/scopes/acme/web/repo-sha1.git/objects",
+        "/dev/shm/state/scopes/acme/web/repo-sha1.git/objects",
+    ] {
+        let cmd = build_execution_command(
+            &IsolationMode::Bubblewrap(BubblewrapConfig {
+                git_objects_ro_bind: Some(host_objects.to_owned()),
+                ..BubblewrapConfig::default()
+            }),
+            repo_env,
+            "/workspace/state/work/job-1/repo",
+            &input.run_cmd,
+            &BTreeMap::new(),
+        )
+        .expect("canonical host git_objects_ro_bind under reserved sandbox prefix must succeed");
+        assert!(cmd.args.windows(3).any(|w| {
+            w[0] == "--ro-bind" && w[1] == host_objects && w[2] == BWRAP_GIT_OBJECTS_MOUNT
+        }));
     }
 
     // Hardened git fetch env

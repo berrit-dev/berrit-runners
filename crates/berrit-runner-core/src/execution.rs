@@ -48,6 +48,15 @@ pub const NIXOS_DEFAULT_RO_BINDS: &[&str] = &[
     "/run/current-system/sw",
 ];
 
+/// Fixed in-sandbox mountpoint and working directory for Bubblewrap jobs so build tools
+/// (such as Cargo) observe a deterministic checkout path across runs regardless of host job IDs.
+pub const BWRAP_WORKDIR_MOUNT: &str = "/workspace";
+
+/// Fixed in-sandbox read-only mountpoint for the per-scope bare Git mirror `objects/` directory
+/// in Bubblewrap jobs, keeping the host `state_dir` path out of `.git/objects/info/alternates`
+/// and working even when the host `state_dir` lives under a reserved sandbox prefix.
+pub const BWRAP_GIT_OBJECTS_MOUNT: &str = "/run/berrit-git-objects";
+
 /// Errors returned when validating execution paths, credentials, or environment variables.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ExecutionError {
@@ -223,6 +232,11 @@ pub struct BubblewrapConfig {
     pub bind_nix_daemon: bool,
     /// Additional host paths mounted read-only at the same path inside the sandbox.
     pub extra_ro_binds: Vec<String>,
+    /// Internal runner-managed host path to the canonical bare Git mirror `objects/` directory,
+    /// mounted read-only at [`BWRAP_GIT_OBJECTS_MOUNT`] (`/run/berrit-git-objects`) inside the
+    /// sandbox. Defaults to `None` and is intentionally excluded from user-facing runner TOML
+    /// configuration.
+    pub git_objects_ro_bind: Option<String>,
     /// Share the host network namespace (default `true`: checks may fetch or talk to clouds/OIDC).
     pub share_net: bool,
 }
@@ -233,6 +247,7 @@ impl Default for BubblewrapConfig {
             bind_nix_store: true,
             bind_nix_daemon: true,
             extra_ro_binds: Vec::new(),
+            git_objects_ro_bind: None,
             share_net: true,
         }
     }
@@ -251,6 +266,7 @@ impl BubblewrapConfig {
                 .iter()
                 .map(|&path| path.to_owned())
                 .collect(),
+            git_objects_ro_bind: None,
             share_net: true,
         }
     }
@@ -276,51 +292,146 @@ fn is_valid_job_env_key(key: &str) -> bool {
         && is_valid_env_key(key)
 }
 
-fn validate_absolute_path(path: &str) -> Result<(), ExecutionError> {
-    let err = |reason: &'static str| ExecutionError::InvalidPath {
-        path: path.to_owned(),
-        reason,
-    };
-    if path.is_empty() {
-        return Err(err("path must not be empty"));
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    if path.contains('\0') {
-        return Err(err("path must not contain NUL bytes"));
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
     }
-    let Some(rest) = path.strip_prefix('/') else {
-        return Err(err("path must be absolute (start with `/`)"));
-    };
-    if rest.is_empty() {
-        return Err(err("path must not be root `/`"));
+    true
+}
+
+fn has_mount_prefix(path: &[u8], mount: &[u8]) -> bool {
+    if path.len() < mount.len() {
+        return false;
     }
-    for seg in rest.split('/') {
-        if seg.is_empty() {
-            return Err(err("path must not contain empty or trailing `/` segments"));
+    let mut i = 0;
+    while i < mount.len() {
+        if path[i] != mount[i] {
+            return false;
         }
-        if seg == "." {
-            return Err(err("path must not contain `.` components"));
+        i += 1;
+    }
+    path.len() == mount.len() || path[mount.len()] == b'/'
+}
+
+fn is_tmp_subpath(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() > 5
+        && bytes[0] == b'/'
+        && bytes[1] == b't'
+        && bytes[2] == b'm'
+        && bytes[3] == b'p'
+        && bytes[4] == b'/'
+}
+
+fn check_absolute_path_bytes(bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.is_empty() {
+        return Err("path must not be empty");
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return Err("path must not contain NUL bytes");
         }
-        if seg == ".." {
-            return Err(err("path must not contain `..` traversal components"));
+        if bytes[i].is_ascii_control() {
+            return Err("path must not contain ASCII control characters");
         }
+        i += 1;
+    }
+    if bytes[0] != b'/' {
+        return Err("path must be absolute (start with `/`)");
+    }
+    if bytes.len() == 1 {
+        return Err("path must not be root `/`");
+    }
+    let mut seg_len = 0usize;
+    let mut seg_all_dots = true;
+    let mut idx = 1usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'/' {
+            if seg_len == 0 {
+                return Err("path must not contain empty or trailing `/` segments");
+            }
+            if seg_all_dots && seg_len == 1 {
+                return Err("path must not contain `.` components");
+            }
+            if seg_all_dots && seg_len == 2 {
+                return Err("path must not contain `..` traversal components");
+            }
+            seg_len = 0;
+            seg_all_dots = true;
+        } else {
+            seg_len += 1;
+            if b != b'.' {
+                seg_all_dots = false;
+            }
+        }
+        idx += 1;
+    }
+    if seg_len == 0 {
+        return Err("path must not contain empty or trailing `/` segments");
+    }
+    if seg_all_dots && seg_len == 1 {
+        return Err("path must not contain `.` components");
+    }
+    if seg_all_dots && seg_len == 2 {
+        return Err("path must not contain `..` traversal components");
     }
     Ok(())
 }
 
-fn validate_bwrap_ro_bind(path: &str) -> Result<(), ExecutionError> {
-    validate_absolute_path(path)?;
-    if path == "/proc"
-        || path.starts_with("/proc/")
-        || path == "/dev"
-        || path.starts_with("/dev/")
-        || path == "/tmp"
+fn check_absolute_path(path: &str) -> Result<(), &'static str> {
+    check_absolute_path_bytes(path.as_bytes())
+}
+
+fn validate_absolute_path(path: &str) -> Result<(), ExecutionError> {
+    check_absolute_path(path).map_err(|reason| ExecutionError::InvalidPath {
+        path: path.to_owned(),
+        reason,
+    })
+}
+
+fn check_bwrap_ro_bind_bytes(bytes: &[u8]) -> Result<(), &'static str> {
+    check_absolute_path_bytes(bytes)?;
+    if has_mount_prefix(bytes, b"/proc")
+        || has_mount_prefix(bytes, b"/dev")
+        || bytes_eq(bytes, b"/tmp")
+        || has_mount_prefix(bytes, BWRAP_WORKDIR_MOUNT.as_bytes())
+        || has_mount_prefix(bytes, BWRAP_GIT_OBJECTS_MOUNT.as_bytes())
+        || has_mount_prefix(bytes, b"/nix/store")
+        || has_mount_prefix(bytes, b"/nix/var/nix/daemon-socket")
     {
-        return Err(ExecutionError::InvalidPath {
-            path: path.to_owned(),
-            reason: "extra_ro_binds must not target reserved sandbox mountpoints (`/`, `/proc`, `/dev`, `/tmp`)",
-        });
+        return Err(
+            "extra_ro_binds must not target reserved sandbox mountpoints (`/`, `/proc`, `/dev`, `/tmp`, `/workspace`, `/run/berrit-git-objects`, `/nix/store`, `/nix/var/nix/daemon-socket`)",
+        );
     }
     Ok(())
+}
+
+fn check_bwrap_ro_bind(path: &str) -> Result<(), &'static str> {
+    check_bwrap_ro_bind_bytes(path.as_bytes())
+}
+
+/// Validates a Bubblewrap `extra_ro_binds` host path.
+///
+/// # Errors
+/// Returns [`ExecutionError::InvalidPath`] if `path` is empty, non-absolute, root (`/`), contains
+/// empty/trailing `/` segments, `.` or `..` components, or ASCII control characters (including
+/// NUL), or targets a reserved sandbox mountpoint (`/proc`, `/proc/*`, `/dev`, `/dev/*`, exact
+/// `/tmp`, `/workspace`, `/workspace/*`, `/run/berrit-git-objects`, `/run/berrit-git-objects/*`,
+/// `/nix/store`, `/nix/store/*`, `/nix/var/nix/daemon-socket`, or `/nix/var/nix/daemon-socket/*`).
+pub fn validate_bwrap_ro_bind(path: &str) -> Result<(), ExecutionError> {
+    check_bwrap_ro_bind(path).map_err(|reason| ExecutionError::InvalidPath {
+        path: path.to_owned(),
+        reason,
+    })
 }
 
 fn validate_env_map(env: &BTreeMap<String, String>) -> Result<(), ExecutionError> {
@@ -381,23 +492,170 @@ pub fn build_job_env(
     env
 }
 
+/// Typed Bubblewrap CLI operation emitted by [`plan_bwrap_ops`] in exact mount/argument order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BwrapOp<'a> {
+    DieWithParent,
+    NewSession,
+    UnsharePid,
+    UnshareUts,
+    UnshareIpc,
+    UnshareNet,
+    ExtraRoBind(&'a str),
+    Proc,
+    Dev,
+    TmpfsTmp,
+    GitObjectsRoBind { host: &'a str, mount: &'static str },
+    NixStoreRoBind,
+    NixDaemonBind,
+    WorkdirBind { host: &'a str, mount: &'static str },
+    Chdir(&'static str),
+    EndOfOptions,
+}
+
+impl BwrapOp<'_> {
+    fn push_args(self, args: &mut Vec<String>) {
+        match self {
+            Self::DieWithParent => args.push("--die-with-parent".to_owned()),
+            Self::NewSession => args.push("--new-session".to_owned()),
+            Self::UnsharePid => args.push("--unshare-pid".to_owned()),
+            Self::UnshareUts => args.push("--unshare-uts".to_owned()),
+            Self::UnshareIpc => args.push("--unshare-ipc".to_owned()),
+            Self::UnshareNet => args.push("--unshare-net".to_owned()),
+            Self::ExtraRoBind(path) => {
+                args.extend(["--ro-bind".to_owned(), path.to_owned(), path.to_owned()]);
+            }
+            Self::Proc => args.extend(["--proc".to_owned(), "/proc".to_owned()]),
+            Self::Dev => args.extend(["--dev".to_owned(), "/dev".to_owned()]),
+            Self::TmpfsTmp => args.extend(["--tmpfs".to_owned(), "/tmp".to_owned()]),
+            Self::GitObjectsRoBind { host, mount } => {
+                args.extend(["--ro-bind".to_owned(), host.to_owned(), mount.to_owned()]);
+            }
+            Self::NixStoreRoBind => {
+                args.extend([
+                    "--ro-bind".to_owned(),
+                    "/nix/store".to_owned(),
+                    "/nix/store".to_owned(),
+                ]);
+            }
+            Self::NixDaemonBind => {
+                args.extend([
+                    "--bind".to_owned(),
+                    "/nix/var/nix/daemon-socket".to_owned(),
+                    "/nix/var/nix/daemon-socket".to_owned(),
+                ]);
+            }
+            Self::WorkdirBind { host, mount } => {
+                args.extend(["--bind".to_owned(), host.to_owned(), mount.to_owned()]);
+            }
+            Self::Chdir(dir) => args.extend(["--chdir".to_owned(), dir.to_owned()]),
+            Self::EndOfOptions => args.push("--".to_owned()),
+        }
+    }
+}
+
+/// Plans all Bubblewrap CLI operations up to and including [`BwrapOp::EndOfOptions`] (zero heap
+/// allocations) while enforcing reserved-mountpoint rejection and strict mount ordering:
+/// non-`/tmp/` `extra_ro_binds` < `--proc`/`--dev`/`--tmpfs` < `/tmp/*` `extra_ro_binds` <
+/// `--ro-bind <git_objects> /run/berrit-git-objects` < Nix mounts < `--bind <workdir> /workspace`
+/// < `--chdir /workspace` < `--`.
+fn plan_bwrap_ops<'a, S: AsRef<str>>(
+    bind_nix_store: bool,
+    bind_nix_daemon: bool,
+    share_net: bool,
+    extra_ro_binds: &'a [S],
+    git_objects_ro_bind: Option<&'a str>,
+    workdir: &'a str,
+    mut emit: impl FnMut(BwrapOp<'a>),
+) -> Result<(), (&'a str, &'static str)> {
+    check_absolute_path(workdir).map_err(|reason| (workdir, reason))?;
+    if let Some(git_objects) = git_objects_ro_bind {
+        check_absolute_path(git_objects).map_err(|reason| (git_objects, reason))?;
+    }
+    let mut i = 0;
+    while i < extra_ro_binds.len() {
+        let ro_path = extra_ro_binds[i].as_ref();
+        check_bwrap_ro_bind(ro_path).map_err(|reason| (ro_path, reason))?;
+        i += 1;
+    }
+
+    emit(BwrapOp::DieWithParent);
+    emit(BwrapOp::NewSession);
+    emit(BwrapOp::UnsharePid);
+    emit(BwrapOp::UnshareUts);
+    emit(BwrapOp::UnshareIpc);
+    if !share_net {
+        emit(BwrapOp::UnshareNet);
+    }
+    // Emit non-`/tmp/` read-only host binds BEFORE `--proc`, `--dev`, `--tmpfs /tmp`,
+    // `/run/berrit-git-objects`, `/nix/*`, and `--bind <workdir> /workspace` so an extra bind can
+    // never overmount the sandbox's `/proc`, `/dev`, `/tmp`, git objects, Nix mounts, or
+    // `/workspace`.
+    let mut i = 0;
+    while i < extra_ro_binds.len() {
+        let path = extra_ro_binds[i].as_ref();
+        if !is_tmp_subpath(path) {
+            emit(BwrapOp::ExtraRoBind(path));
+        }
+        i += 1;
+    }
+    emit(BwrapOp::Proc);
+    emit(BwrapOp::Dev);
+    emit(BwrapOp::TmpfsTmp);
+    // Emit strict `/tmp/*` read-only subpaths AFTER `--tmpfs /tmp` so the fresh `/tmp`
+    // tmpfs does not shadow them, while still placing them BEFORE `/run/berrit-git-objects`,
+    // Nix mounts, and `--bind <workdir> /workspace`. Exact `/tmp` is already rejected by
+    // `check_bwrap_ro_bind`.
+    let mut i = 0;
+    while i < extra_ro_binds.len() {
+        let path = extra_ro_binds[i].as_ref();
+        if is_tmp_subpath(path) {
+            emit(BwrapOp::ExtraRoBind(path));
+        }
+        i += 1;
+    }
+    if let Some(host) = git_objects_ro_bind {
+        emit(BwrapOp::GitObjectsRoBind {
+            host,
+            mount: BWRAP_GIT_OBJECTS_MOUNT,
+        });
+    }
+    if bind_nix_store {
+        emit(BwrapOp::NixStoreRoBind);
+    }
+    if bind_nix_daemon {
+        emit(BwrapOp::NixDaemonBind);
+    }
+    emit(BwrapOp::WorkdirBind {
+        host: workdir,
+        mount: BWRAP_WORKDIR_MOUNT,
+    });
+    emit(BwrapOp::Chdir(BWRAP_WORKDIR_MOUNT));
+    emit(BwrapOp::EndOfOptions);
+    Ok(())
+}
+
 /// Builds the full [`CommandSpec`] for running `run_command` in `workdir` under `isolation`,
 /// `repo_env`, and the scrubbed `job_env`.
 ///
-/// For [`IsolationMode::Bubblewrap`], `job_env` is serialized as NUL-separated `--clearenv` and
-/// `--setenv <k> <v>` arguments into [`CommandSpec::bwrap_fd_args`] (zeroized on drop) while
-/// returning an empty [`CommandSpec::env`] and keeping all `--clearenv` / `--setenv` arguments
-/// out of [`CommandSpec::args`]. This keeps `BERRIT_OIDC_TOKEN` and all job environment variables
-/// off `bwrap`'s `/proc/<pid>/cmdline` and ensures `bwrap` itself runs with a clean host
-/// environment.
+/// For [`IsolationMode::Bubblewrap`], host `workdir` is bind-mounted at [`BWRAP_WORKDIR_MOUNT`]
+/// (`/workspace`) with `--chdir /workspace` so build tools see a stable path across jobs, optional
+/// `git_objects_ro_bind` is bind-mounted read-only at [`BWRAP_GIT_OBJECTS_MOUNT`]
+/// (`/run/berrit-git-objects`), and `job_env` is serialized as NUL-separated `--clearenv` and
+/// `--setenv <k> <v>` arguments into [`CommandSpec::bwrap_fd_args`] (zeroized on drop), returning
+/// an empty [`CommandSpec::env`] and keeping all `--clearenv` / `--setenv` arguments out of
+/// [`CommandSpec::args`]. This keeps `BERRIT_OIDC_TOKEN` and all job environment variables off
+/// `bwrap`'s `/proc/<pid>/cmdline` and ensures `bwrap` itself runs with a clean host environment.
 ///
 /// # Errors
-/// Returns [`ExecutionError::InvalidPath`] if `workdir` or any `extra_ro_binds` entry is empty,
-/// non-absolute, root (`/`), contains empty/trailing `/` segments, contains `.` or `..`
-/// components, or contains NUL bytes, or if any `extra_ro_binds` entry targets reserved sandbox
-/// mountpoints (`/proc`, `/proc/*`, `/dev`, `/dev/*`, or `/tmp`); returns
-/// [`ExecutionError::InvalidEnvEntry`] if any `job_env` key is empty or contains `=`/`\0`, or
-/// any value contains `\0`.
+/// Returns [`ExecutionError::InvalidPath`] if `workdir`, `git_objects_ro_bind`, or any
+/// `extra_ro_binds` entry is empty, non-absolute, root (`/`), contains empty/trailing `/`
+/// segments, contains `.` or `..` components, or contains ASCII control characters (including NUL),
+/// or if any `extra_ro_binds` entry targets reserved sandbox mountpoints (`/proc`, `/proc/*`,
+/// `/dev`, `/dev/*`, exact `/tmp`, `/workspace`, `/workspace/*`, `/run/berrit-git-objects`,
+/// `/run/berrit-git-objects/*`, `/nix/store`, `/nix/store/*`, `/nix/var/nix/daemon-socket`, or
+/// `/nix/var/nix/daemon-socket/*`); returns [`ExecutionError::InvalidEnvEntry`] if any `job_env`
+/// key is empty or contains `=`/`\0`, or any value contains `\0`.
 pub fn build_execution_command(
     isolation: &IsolationMode,
     repo_env: RepoEnv,
@@ -416,71 +674,20 @@ pub fn build_execution_command(
             Ok(inner)
         }
         IsolationMode::Bubblewrap(cfg) => {
-            for ro_path in &cfg.extra_ro_binds {
-                validate_bwrap_ro_bind(ro_path)?;
-            }
-
-            let mut args = vec![
-                "--die-with-parent".to_owned(),
-                "--new-session".to_owned(),
-                "--unshare-pid".to_owned(),
-                "--unshare-uts".to_owned(),
-                "--unshare-ipc".to_owned(),
-            ];
-            if !cfg.share_net {
-                args.push("--unshare-net".to_owned());
-            }
-            // Emit non-`/tmp/` read-only host binds BEFORE `--proc`, `--dev`, `--tmpfs /tmp`,
-            // `/nix/*`, and `--bind <workdir>` so an extra bind can never overmount the sandbox's
-            // `/proc`, `/dev`, `/tmp`, Nix mounts, or job workdir.
-            for ro_path in cfg
-                .extra_ro_binds
-                .iter()
-                .filter(|path| !path.starts_with("/tmp/"))
-            {
-                args.extend(["--ro-bind".to_owned(), ro_path.clone(), ro_path.clone()]);
-            }
-            args.extend([
-                "--proc".to_owned(),
-                "/proc".to_owned(),
-                "--dev".to_owned(),
-                "/dev".to_owned(),
-                "--tmpfs".to_owned(),
-                "/tmp".to_owned(),
-            ]);
-            // Emit strict `/tmp/*` read-only subpaths (e.g. a runner whose state_dir lives under
-            // `/tmp` during tests or ephemeral runs) AFTER `--tmpfs /tmp` so the fresh `/tmp`
-            // tmpfs does not shadow them, while still placing them BEFORE Nix mounts and
-            // `--bind <workdir>`. Exact `/tmp` is already rejected by `validate_bwrap_ro_bind`.
-            for ro_path in cfg
-                .extra_ro_binds
-                .iter()
-                .filter(|path| path.starts_with("/tmp/"))
-            {
-                args.extend(["--ro-bind".to_owned(), ro_path.clone(), ro_path.clone()]);
-            }
-            if cfg.bind_nix_store {
-                args.extend([
-                    "--ro-bind".to_owned(),
-                    "/nix/store".to_owned(),
-                    "/nix/store".to_owned(),
-                ]);
-            }
-            if cfg.bind_nix_daemon {
-                args.extend([
-                    "--bind".to_owned(),
-                    "/nix/var/nix/daemon-socket".to_owned(),
-                    "/nix/var/nix/daemon-socket".to_owned(),
-                ]);
-            }
-            args.extend([
-                "--bind".to_owned(),
-                workdir.to_owned(),
-                workdir.to_owned(),
-                "--chdir".to_owned(),
-                workdir.to_owned(),
-                "--".to_owned(),
-            ]);
+            let mut args = Vec::new();
+            plan_bwrap_ops(
+                cfg.bind_nix_store,
+                cfg.bind_nix_daemon,
+                cfg.share_net,
+                &cfg.extra_ro_binds,
+                cfg.git_objects_ro_bind.as_deref(),
+                workdir,
+                |op| op.push_args(&mut args),
+            )
+            .map_err(|(path, reason)| ExecutionError::InvalidPath {
+                path: path.to_owned(),
+                reason,
+            })?;
             args.push(inner.program);
             args.extend(inner.args);
 
@@ -562,6 +769,288 @@ pub fn git_init_args(commit: &CommitId, bare: bool) -> Vec<&'static str> {
         args.push("--object-format=sha256");
     }
     args
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Symbolically proves `check_absolute_path_bytes` and `check_bwrap_ro_bind_bytes` reject all
+    /// invalid paths (`""`, relative, `"/"`, `"//"`, trailing `"/"`, `"."`, `".."`, NUL, ASCII
+    /// control characters) and all reserved Bubblewrap mountpoints (`/proc`, `/proc/*`, `/dev`,
+    /// `/dev/*`, `/tmp`, `/workspace`, `/workspace/*`, `/run/berrit-git-objects`,
+    /// `/run/berrit-git-objects/*`, `/nix/store`, `/nix/store/*`, `/nix/var/nix/daemon-socket`,
+    /// `/nix/var/nix/daemon-socket/*`) across arbitrary byte values `0..=255`, while permitting
+    /// valid prefix lookalikes and strict `/tmp/*` subpaths.
+    #[kani::proof]
+    #[kani::unwind(30)]
+    fn validate_bwrap_ro_bind_rejects_reserved_and_invalid_paths() {
+        // 1. Arbitrary 0..=4-byte paths for `check_absolute_path_bytes`.
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        let b2: u8 = kani::any();
+        let b3: u8 = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let raw = [b0, b1, b2, b3];
+        let slice = &raw[..len];
+        let abs_ok = check_absolute_path_bytes(slice).is_ok();
+        if abs_ok {
+            assert!(len >= 2);
+            assert!(raw[0] == b'/');
+            assert!(raw[len - 1] != b'/');
+            let mut i = 0;
+            while i < len {
+                assert!(raw[i] != 0);
+                assert!(!raw[i].is_ascii_control());
+                if i + 1 < len {
+                    assert!(!(raw[i] == b'/' && raw[i + 1] == b'/'));
+                }
+                i += 1;
+            }
+            assert!(!bytes_eq(slice, b"/."));
+            assert!(!bytes_eq(slice, b"/.."));
+            assert!(!bytes_eq(slice, b"/a/."));
+            assert!(!bytes_eq(slice, b"/./a"));
+        }
+
+        // 2. Symbolic 0..=2-byte suffix appended to each reserved mountpoint prefix.
+        let prefix_choice: u8 = kani::any();
+        kani::assume(prefix_choice < 7);
+        let prefix: &[u8] = match prefix_choice {
+            0 => b"/proc",
+            1 => b"/dev",
+            2 => b"/tmp",
+            3 => BWRAP_WORKDIR_MOUNT.as_bytes(),
+            4 => BWRAP_GIT_OBJECTS_MOUNT.as_bytes(),
+            5 => b"/nix/store",
+            _ => b"/nix/var/nix/daemon-socket",
+        };
+        let s0: u8 = kani::any();
+        let s1: u8 = kani::any();
+        let slen: usize = kani::any();
+        kani::assume(slen <= 2);
+
+        let mut buf = [0u8; 28];
+        let plen = prefix.len();
+        let mut i = 0;
+        while i < plen {
+            buf[i] = prefix[i];
+            i += 1;
+        }
+        if slen >= 1 {
+            buf[plen] = s0;
+        }
+        if slen >= 2 {
+            buf[plen + 1] = s1;
+        }
+        let candidate = &buf[..plen + slen];
+        let abs_valid = check_absolute_path_bytes(candidate).is_ok();
+        let ro_ok = check_bwrap_ro_bind_bytes(candidate).is_ok();
+
+        if prefix_choice == 2 {
+            // `/tmp` itself is forbidden; strict valid `/tmp/*` subpaths and `/tmp*` lookalikes are allowed.
+            assert!(ro_ok == (abs_valid && slen > 0));
+        } else {
+            // Reserved mountpoints and every subpath under them are strictly forbidden; valid
+            // non-slash prefix lookalikes (e.g. `/workspace2`, `/run/berrit-git-objects2`,
+            // `/nix/store-extra`) are allowed.
+            let is_exact_or_subpath = slen == 0 || s0 == b'/';
+            assert!(ro_ok == (abs_valid && !is_exact_or_subpath));
+        }
+    }
+
+    /// Formally proves `plan_bwrap_ops` (zero heap allocations) rejects any reserved
+    /// `extra_ro_binds` target (including `/workspace`, `/run/berrit-git-objects`, `/nix/store`,
+    /// `/nix/var/nix/daemon-socket`), accepts any valid canonical host `git_objects_ro_bind`
+    /// (including host paths under `/workspace/state/...` and `/dev/shm/...`), mounts
+    /// `git_objects_ro_bind` at `/run/berrit-git-objects` and `workdir` at `/workspace` with
+    /// `--chdir /workspace`, and enforces strict mount ordering across every combination of flags.
+    #[kani::proof]
+    #[kani::unwind(30)]
+    fn bwrap_argv_mounts_workdir_at_workspace_in_strict_order() {
+        let bind_nix_store: bool = kani::any();
+        let bind_nix_daemon: bool = kani::any();
+        let share_net: bool = kani::any();
+
+        let pick_bind = |choice: u8| -> Option<&'static str> {
+            match choice {
+                0 => None,
+                1 => Some("/etc/ssl"),
+                2 => Some("/tmp/obj"),
+                3 => Some("/workspace"),
+                4 => Some("/workspace/s"),
+                5 => Some("/tmp"),
+                6 => Some("/proc"),
+                7 => Some("/dev/shm"),
+                8 => Some("/run/berrit-git-objects"),
+                9 => Some("/run/berrit-git-objects/p"),
+                10 => Some("/nix/store"),
+                _ => Some("/nix/var/nix/daemon-socket"),
+            }
+        };
+
+        let pick_git_objects = |choice: u8| -> Option<&'static str> {
+            match choice {
+                0 => None,
+                1 => Some("/var/lib/s/objects"),
+                2 => Some("/workspace/state/objects"),
+                3 => Some("/dev/shm/state/objects"),
+                4 => Some("/tmp/state/objects"),
+                _ => Some("/"),
+            }
+        };
+
+        let c0: u8 = kani::any();
+        let c1: u8 = kani::any();
+        let g0: u8 = kani::any();
+        kani::assume(c0 < 12 && c1 < 12 && g0 < 6);
+        let mut extra_buf = [""; 2];
+        let mut extra_len = 0usize;
+        if let Some(p) = pick_bind(c0) {
+            extra_buf[extra_len] = p;
+            extra_len += 1;
+        }
+        if let Some(p) = pick_bind(c1) {
+            extra_buf[extra_len] = p;
+            extra_len += 1;
+        }
+        let git_objects = pick_git_objects(g0);
+
+        let workdir = "/work/j";
+        let mut count = 0usize;
+        let mut has_unshare_net = false;
+        let mut proc_idx: Option<usize> = None;
+        let mut dev_idx: Option<usize> = None;
+        let mut tmp_idx: Option<usize> = None;
+        let mut non_tmp_bind_idx: Option<usize> = None;
+        let mut tmp_bind_idx: Option<usize> = None;
+        let mut git_obj_idx: Option<usize> = None;
+        let mut nix_store_idx: Option<usize> = None;
+        let mut nix_daemon_idx: Option<usize> = None;
+        let mut workdir_idx: Option<usize> = None;
+        let mut chdir_idx: Option<usize> = None;
+        let mut sep_idx: Option<usize> = None;
+
+        let res = plan_bwrap_ops(
+            bind_nix_store,
+            bind_nix_daemon,
+            share_net,
+            &extra_buf[..extra_len],
+            git_objects,
+            workdir,
+            |op| {
+                match op {
+                    BwrapOp::UnshareNet => has_unshare_net = true,
+                    BwrapOp::ExtraRoBind(path) => {
+                        if is_tmp_subpath(path) {
+                            tmp_bind_idx = Some(count);
+                        } else {
+                            non_tmp_bind_idx = Some(count);
+                        }
+                    }
+                    BwrapOp::Proc => proc_idx = Some(count),
+                    BwrapOp::Dev => dev_idx = Some(count),
+                    BwrapOp::TmpfsTmp => tmp_idx = Some(count),
+                    BwrapOp::GitObjectsRoBind { host, mount } => {
+                        let expected = git_objects.unwrap();
+                        assert!(bytes_eq(host.as_bytes(), expected.as_bytes()));
+                        assert!(bytes_eq(
+                            mount.as_bytes(),
+                            BWRAP_GIT_OBJECTS_MOUNT.as_bytes()
+                        ));
+                        git_obj_idx = Some(count);
+                    }
+                    BwrapOp::NixStoreRoBind => nix_store_idx = Some(count),
+                    BwrapOp::NixDaemonBind => nix_daemon_idx = Some(count),
+                    BwrapOp::WorkdirBind { host, mount } => {
+                        assert!(bytes_eq(host.as_bytes(), workdir.as_bytes()));
+                        assert!(bytes_eq(mount.as_bytes(), BWRAP_WORKDIR_MOUNT.as_bytes()));
+                        workdir_idx = Some(count);
+                    }
+                    BwrapOp::Chdir(dir) => {
+                        assert!(bytes_eq(dir.as_bytes(), BWRAP_WORKDIR_MOUNT.as_bytes()));
+                        chdir_idx = Some(count);
+                    }
+                    BwrapOp::EndOfOptions => sep_idx = Some(count),
+                    BwrapOp::DieWithParent
+                    | BwrapOp::NewSession
+                    | BwrapOp::UnsharePid
+                    | BwrapOp::UnshareUts
+                    | BwrapOp::UnshareIpc => {}
+                }
+                count += 1;
+            },
+        );
+
+        let any_invalid = c0 >= 3 || c1 >= 3 || g0 == 5;
+        if any_invalid {
+            assert!(res.is_err());
+            assert!(count == 0);
+            return;
+        }
+        assert!(res.is_ok());
+        assert!(has_unshare_net == !share_net);
+
+        let proc_i = proc_idx.unwrap();
+        let dev_i = dev_idx.unwrap();
+        let tmp_i = tmp_idx.unwrap();
+        let work_i = workdir_idx.unwrap();
+        let chdir_i = chdir_idx.unwrap();
+        let sep_i = sep_idx.unwrap();
+
+        assert!(sep_i + 1 == count);
+        assert!(proc_i < dev_i);
+        assert!(dev_i < tmp_i);
+        assert!(tmp_i < work_i);
+        assert!(work_i + 1 == chdir_i);
+        assert!(chdir_i + 1 == sep_i);
+
+        match git_obj_idx {
+            Some(gi) => {
+                assert!(git_objects.is_some());
+                assert!(tmp_i < gi && gi < work_i);
+                if let Some(tb) = tmp_bind_idx {
+                    assert!(tb < gi);
+                }
+                if let Some(ns) = nix_store_idx {
+                    assert!(gi < ns);
+                }
+                if let Some(nd) = nix_daemon_idx {
+                    assert!(gi < nd);
+                }
+            }
+            None => {
+                assert!(git_objects.is_none());
+            }
+        }
+        match nix_store_idx {
+            Some(i) => {
+                assert!(bind_nix_store);
+                assert!(tmp_i < i && i < work_i);
+            }
+            None => {
+                assert!(!bind_nix_store);
+            }
+        }
+        match nix_daemon_idx {
+            Some(i) => {
+                assert!(bind_nix_daemon);
+                assert!(tmp_i < i && i < work_i);
+            }
+            None => {
+                assert!(!bind_nix_daemon);
+            }
+        }
+        if c0 == 1 || c1 == 1 {
+            let i = non_tmp_bind_idx.unwrap();
+            assert!(i < proc_i);
+        }
+        if c0 == 2 || c1 == 2 {
+            let i = tmp_bind_idx.unwrap();
+            assert!(tmp_i < i && i < work_i);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -764,8 +1253,14 @@ mod tests {
 
         let sep = cmd.args.iter().position(|a| a == "--").unwrap();
         assert_eq!(
-            &cmd.args[sep - 2..sep],
-            &["--chdir", "/var/lib/berrit/jobs/7"]
+            &cmd.args[sep - 5..sep],
+            &[
+                "--bind",
+                "/var/lib/berrit/jobs/7",
+                BWRAP_WORKDIR_MOUNT,
+                "--chdir",
+                BWRAP_WORKDIR_MOUNT,
+            ]
         );
         assert_eq!(
             &cmd.args[sep + 1..],
@@ -849,6 +1344,7 @@ mod tests {
             bind_nix_store: false,
             bind_nix_daemon: false,
             extra_ro_binds: Vec::new(),
+            git_objects_ro_bind: None,
         };
         let cmd_no_net = build_execution_command(
             &IsolationMode::Bubblewrap(no_net),
@@ -982,6 +1478,11 @@ mod tests {
             "/tmp/",
             "/tmp/../etc",
             "/tmp/job\0bad",
+            "/tmp/job\nbad",
+            "/tmp/job\rbad",
+            "/tmp/job\tbad",
+            "/tmp/job\x1fbad",
+            "/tmp/job\x7fbad",
             "..",
         ] {
             assert!(
@@ -999,6 +1500,13 @@ mod tests {
             );
             assert!(
                 matches!(
+                    validate_bwrap_ro_bind(bad_path),
+                    Err(ExecutionError::InvalidPath { .. })
+                ),
+                "validate_bwrap_ro_bind({bad_path:?}) should be rejected"
+            );
+            assert!(
+                matches!(
                     build_execution_command(
                         &IsolationMode::Bubblewrap(BubblewrapConfig {
                             extra_ro_binds: vec![bad_path.to_owned()],
@@ -1012,6 +1520,22 @@ mod tests {
                     Err(ExecutionError::InvalidPath { .. })
                 ),
                 "ro-bind {bad_path:?} should be rejected"
+            );
+            assert!(
+                matches!(
+                    build_execution_command(
+                        &IsolationMode::Bubblewrap(BubblewrapConfig {
+                            git_objects_ro_bind: Some(bad_path.to_owned()),
+                            ..BubblewrapConfig::default()
+                        }),
+                        RepoEnv::BareShell,
+                        "/tmp/job",
+                        "true",
+                        &job_env,
+                    ),
+                    Err(ExecutionError::InvalidPath { .. })
+                ),
+                "git_objects_ro_bind {bad_path:?} should be rejected"
             );
         }
 
@@ -1045,7 +1569,24 @@ mod tests {
             "/dev/null",
             "/dev/shm",
             "/tmp",
+            BWRAP_WORKDIR_MOUNT,
+            "/workspace/sub",
+            "/workspace/a/b",
+            BWRAP_GIT_OBJECTS_MOUNT,
+            "/run/berrit-git-objects/pack",
+            "/run/berrit-git-objects/a/b",
+            "/nix/store",
+            "/nix/store/abc-foo",
+            "/nix/var/nix/daemon-socket",
+            "/nix/var/nix/daemon-socket/socket",
         ] {
+            assert!(
+                matches!(
+                    validate_bwrap_ro_bind(reserved_bind),
+                    Err(ExecutionError::InvalidPath { .. })
+                ),
+                "validate_bwrap_ro_bind({reserved_bind:?}) should be rejected"
+            );
             assert!(
                 matches!(
                     build_execution_command(
@@ -1069,9 +1610,20 @@ mod tests {
             "/procfs",
             "/device",
             "/tmpfs",
-            "/tmp/runner-state/git/acme/web/objects",
+            "/workspace2",
+            "/workspaces/demo",
+            "/run/berrit-git-objects2",
+            "/run/current-system/sw",
+            "/nix",
+            "/nix/store-extra",
+            "/nix/var/nix/daemon-socket2",
+            "/tmp/runner-state/shared",
             "/var/lib/berrit/.hidden",
         ] {
+            assert!(
+                validate_bwrap_ro_bind(allowed_bind).is_ok(),
+                "validate_bwrap_ro_bind({allowed_bind:?}) should be accepted"
+            );
             assert!(
                 build_execution_command(
                     &IsolationMode::Bubblewrap(BubblewrapConfig {
@@ -1085,6 +1637,45 @@ mod tests {
                 )
                 .is_ok(),
                 "valid ro-bind {allowed_bind:?} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn bwrap_git_objects_ro_bind_permits_host_paths_under_reserved_prefixes() {
+        let mut job_env = BTreeMap::new();
+        job_env.insert("BERRIT_OIDC_TOKEN".to_owned(), "jwt-token".to_owned());
+
+        // `git_objects_ro_bind` mounts onto `/run/berrit-git-objects`, so canonical host paths
+        // living under reserved sandbox prefixes (such as `/workspace/state/...` or `/dev/shm/...`)
+        // are explicitly permitted.
+        for host_git_objects in [
+            "/workspace/state/scopes/acme/web/repo-sha1.git/objects",
+            "/dev/shm/state/scopes/acme/web/repo-sha1.git/objects",
+            "/tmp/state/scopes/acme/web/repo-sha1.git/objects",
+            "/var/lib/berrit-runner/scopes/acme/web/repo-sha1.git/objects",
+        ] {
+            let cmd = build_execution_command(
+                &IsolationMode::Bubblewrap(BubblewrapConfig {
+                    git_objects_ro_bind: Some(host_git_objects.to_owned()),
+                    ..BubblewrapConfig::default()
+                }),
+                RepoEnv::BareShell,
+                "/workspace/state/work/job-1/repo",
+                "git rev-parse HEAD",
+                &job_env,
+            )
+            .expect("canonical host git_objects_ro_bind must succeed even under reserved prefixes");
+            assert!(
+                find_triple(
+                    &cmd.args,
+                    "--ro-bind",
+                    host_git_objects,
+                    BWRAP_GIT_OBJECTS_MOUNT
+                )
+                .is_some(),
+                "missing --ro-bind {host_git_objects} {BWRAP_GIT_OBJECTS_MOUNT} in {:?}",
+                cmd.args
             );
         }
     }
@@ -1105,16 +1696,18 @@ mod tests {
         job_env.insert("BERRIT_OIDC_TOKEN".to_owned(), "jwt-token".to_owned());
 
         let workdir = "/var/lib/berrit/work/job-42";
-        let tmp_objects = "/tmp/runner-state/git/acme/web/objects";
+        let tmp_shared = "/tmp/runner-shared/tools";
+        let git_objects = "/workspace/state/scopes/acme/web/repo-sha1.git/objects";
         let cfg = BubblewrapConfig {
             bind_nix_store: true,
             bind_nix_daemon: true,
             extra_ro_binds: vec![
                 "/etc/ssl".to_owned(),
                 "/nix".to_owned(),
-                tmp_objects.to_owned(),
+                tmp_shared.to_owned(),
                 "/bin".to_owned(),
             ],
+            git_objects_ro_bind: Some(git_objects.to_owned()),
             share_net: true,
         };
         let cmd = build_execution_command(
@@ -1135,7 +1728,14 @@ mod tests {
         let proc_idx = find_pair(bwrap_args, "--proc", "/proc").unwrap();
         let dev_idx = find_pair(bwrap_args, "--dev", "/dev").unwrap();
         let tmp_idx = find_pair(bwrap_args, "--tmpfs", "/tmp").unwrap();
-        let tmp_obj_idx = find_triple(bwrap_args, "--ro-bind", tmp_objects, tmp_objects).unwrap();
+        let tmp_shared_idx = find_triple(bwrap_args, "--ro-bind", tmp_shared, tmp_shared).unwrap();
+        let git_objects_idx = find_triple(
+            bwrap_args,
+            "--ro-bind",
+            git_objects,
+            BWRAP_GIT_OBJECTS_MOUNT,
+        )
+        .unwrap();
         let nix_store_idx =
             find_triple(bwrap_args, "--ro-bind", "/nix/store", "/nix/store").unwrap();
         let nix_daemon_idx = find_triple(
@@ -1145,17 +1745,20 @@ mod tests {
             "/nix/var/nix/daemon-socket",
         )
         .unwrap();
-        let workdir_bind_idx = find_triple(bwrap_args, "--bind", workdir, workdir).unwrap();
-        let chdir_idx = find_pair(bwrap_args, "--chdir", workdir).unwrap();
+        let workdir_bind_idx =
+            find_triple(bwrap_args, "--bind", workdir, BWRAP_WORKDIR_MOUNT).unwrap();
+        let chdir_idx = find_pair(bwrap_args, "--chdir", BWRAP_WORKDIR_MOUNT).unwrap();
 
         assert!(etc_idx < nix_idx && nix_idx < bin_idx);
         assert!(bin_idx < proc_idx);
         assert!(proc_idx < dev_idx && dev_idx < tmp_idx);
-        assert!(tmp_idx < tmp_obj_idx);
-        assert!(tmp_obj_idx < nix_store_idx);
+        assert!(tmp_idx < tmp_shared_idx);
+        assert!(tmp_shared_idx < git_objects_idx);
+        assert!(git_objects_idx < nix_store_idx);
         assert!(nix_store_idx < nix_daemon_idx);
         assert!(nix_daemon_idx < workdir_bind_idx);
         assert!(workdir_bind_idx < chdir_idx);
+        assert_eq!(chdir_idx + 2, sep);
     }
 
     #[test]
@@ -1383,9 +1986,20 @@ mod tests {
                 Just("/a/./b".to_owned()),
                 Just("/a/../b".to_owned()),
                 Just("/tmp/".to_owned()),
+                Just("/tmp/\nbad".to_owned()),
                 Just("relative/work".to_owned()),
                 "/[a-z0-9_.-]{1,8}(/[a-z0-9_.-]{1,8}){0,3}",
             ],
+            git_objects_ro_bind in prop::option::of(prop_oneof![
+                Just("/".to_owned()),
+                Just("relative/objects".to_owned()),
+                Just("/a/../b".to_owned()),
+                Just("/tmp/bad\tpath".to_owned()),
+                Just("/workspace/state/scopes/acme/web/repo-sha1.git/objects".to_owned()),
+                Just("/dev/shm/state/scopes/acme/web/repo-sha1.git/objects".to_owned()),
+                Just("/tmp/state/scopes/acme/web/repo-sha1.git/objects".to_owned()),
+                "/[a-z0-9_.-]{1,8}(/[a-z0-9_.-]{1,8}){0,3}",
+            ]),
             extra_ro_binds in prop::collection::vec(
                 prop_oneof![
                     Just("/".to_owned()),
@@ -1395,10 +2009,25 @@ mod tests {
                     Just("/proc/self".to_owned()),
                     Just("/dev".to_owned()),
                     Just("/dev/null".to_owned()),
+                    Just("/dev/shm".to_owned()),
                     Just("/tmp".to_owned()),
                     Just("/tmp/".to_owned()),
-                    Just("/tmp/state/objects".to_owned()),
+                    Just("/tmp/shared".to_owned()),
+                    Just(BWRAP_WORKDIR_MOUNT.to_owned()),
+                    Just("/workspace/".to_owned()),
+                    Just("/workspace/sub".to_owned()),
+                    Just("/workspace2".to_owned()),
+                    Just(BWRAP_GIT_OBJECTS_MOUNT.to_owned()),
+                    Just("/run/berrit-git-objects/sub".to_owned()),
+                    Just("/run/berrit-git-objects2".to_owned()),
+                    Just("/nix/store".to_owned()),
+                    Just("/nix/store/pkg".to_owned()),
+                    Just("/nix/store-extra".to_owned()),
+                    Just("/nix/var/nix/daemon-socket".to_owned()),
+                    Just("/nix/var/nix/daemon-socket/s".to_owned()),
                     Just("/etc/ssl".to_owned()),
+                    Just("/etc/ssl/".to_owned()),
+                    Just("/opt/bad\tdir".to_owned()),
                     Just("/nix".to_owned()),
                     "/[a-z0-9_.-]{1,8}(/[a-z0-9_.-]{1,8}){0,3}",
                 ],
@@ -1407,7 +2036,7 @@ mod tests {
         ) {
             let is_valid_abs = |p: &str| {
                 !p.is_empty()
-                    && !p.contains('\0')
+                    && !p.bytes().any(|b| b.is_ascii_control())
                     && p.strip_prefix('/').is_some_and(|rest| {
                         !rest.is_empty()
                             && rest.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
@@ -1420,13 +2049,23 @@ mod tests {
                     && p != "/dev"
                     && !p.starts_with("/dev/")
                     && p != "/tmp"
+                    && p != BWRAP_WORKDIR_MOUNT
+                    && !p.starts_with("/workspace/")
+                    && p != BWRAP_GIT_OBJECTS_MOUNT
+                    && !p.starts_with("/run/berrit-git-objects/")
+                    && p != "/nix/store"
+                    && !p.starts_with("/nix/store/")
+                    && p != "/nix/var/nix/daemon-socket"
+                    && !p.starts_with("/nix/var/nix/daemon-socket/")
             };
 
-            let expected_ok =
-                is_valid_abs(&workdir) && extra_ro_binds.iter().all(|p| is_valid_ro(p));
+            let expected_ok = is_valid_abs(&workdir)
+                && git_objects_ro_bind.as_deref().is_none_or(is_valid_abs)
+                && extra_ro_binds.iter().all(|p| is_valid_ro(p));
             let res = build_execution_command(
                 &IsolationMode::Bubblewrap(BubblewrapConfig {
                     extra_ro_binds: extra_ro_binds.clone(),
+                    git_objects_ro_bind: git_objects_ro_bind.clone(),
                     ..BubblewrapConfig::default()
                 }),
                 RepoEnv::BareShell,
@@ -1437,7 +2076,10 @@ mod tests {
 
             match res {
                 Ok(cmd) => {
-                    prop_assert!(expected_ok, "accepted invalid workdir={workdir:?} binds={extra_ro_binds:?}");
+                    prop_assert!(
+                        expected_ok,
+                        "accepted invalid workdir={workdir:?} git_objects={git_objects_ro_bind:?} binds={extra_ro_binds:?}"
+                    );
                     let sep = cmd.args.iter().position(|a| a == "--").unwrap();
                     let bwrap_args = &cmd.args[..sep];
                     let proc_idx = find_pair(bwrap_args, "--proc", "/proc").unwrap();
@@ -1449,17 +2091,46 @@ mod tests {
                             w[0] == "--ro-bind" && w[1] == "/nix/store" && w[2] == "/nix/store"
                         })
                         .unwrap();
+                    let nix_daemon_idx = bwrap_args
+                        .windows(3)
+                        .rposition(|w| {
+                            w[0] == "--bind"
+                                && w[1] == "/nix/var/nix/daemon-socket"
+                                && w[2] == "/nix/var/nix/daemon-socket"
+                        })
+                        .unwrap();
                     let workdir_idx = bwrap_args
                         .windows(3)
-                        .rposition(|w| w[0] == "--bind" && w[1] == workdir && w[2] == workdir)
+                        .rposition(|w| {
+                            w[0] == "--bind" && w[1] == workdir && w[2] == BWRAP_WORKDIR_MOUNT
+                        })
+                        .unwrap();
+                    let chdir_idx = bwrap_args
+                        .windows(2)
+                        .rposition(|w| w[0] == "--chdir" && w[1] == BWRAP_WORKDIR_MOUNT)
                         .unwrap();
 
                     prop_assert!(proc_idx < dev_idx && dev_idx < tmp_idx);
-                    prop_assert!(tmp_idx < nix_store_idx && nix_store_idx < workdir_idx);
+                    prop_assert!(tmp_idx < nix_store_idx && nix_store_idx < nix_daemon_idx);
+                    prop_assert!(nix_daemon_idx < workdir_idx && workdir_idx < chdir_idx);
+                    prop_assert_eq!(chdir_idx + 2, sep);
+
+                    let mut git_obj_idx = None;
+                    if let Some(src) = git_objects_ro_bind.as_deref() {
+                        let idx =
+                            find_triple(bwrap_args, "--ro-bind", src, BWRAP_GIT_OBJECTS_MOUNT)
+                                .unwrap();
+                        prop_assert!(tmp_idx < idx && idx < nix_store_idx);
+                        git_obj_idx = Some(idx);
+                    }
+
                     for ro in &extra_ro_binds {
                         if ro.starts_with("/tmp/") {
                             let idx = find_triple(bwrap_args, "--ro-bind", ro, ro).unwrap();
                             prop_assert!(tmp_idx < idx && idx < nix_store_idx);
+                            if let Some(gi) = git_obj_idx {
+                                prop_assert!(idx < gi);
+                            }
                         } else {
                             let idx = find_triple(bwrap_args, "--ro-bind", ro, ro).unwrap();
                             prop_assert!(idx < proc_idx);
@@ -1467,7 +2138,10 @@ mod tests {
                     }
                 }
                 Err(ExecutionError::InvalidPath { .. }) => {
-                    prop_assert!(!expected_ok, "rejected valid workdir={workdir:?} binds={extra_ro_binds:?}");
+                    prop_assert!(
+                        !expected_ok,
+                        "rejected valid workdir={workdir:?} git_objects={git_objects_ro_bind:?} binds={extra_ro_binds:?}"
+                    );
                 }
                 Err(other) => prop_assert!(false, "unexpected error: {other:?}"),
             }

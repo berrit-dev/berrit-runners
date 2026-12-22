@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use berrit_runner_core::execution::{
-    IsolationMode, RepoRootFiles, build_execution_command, build_job_env, detect_repo_env,
+    BWRAP_GIT_OBJECTS_MOUNT, IsolationMode, RepoRootFiles, build_execution_command, build_job_env,
+    detect_repo_env,
 };
 use berrit_runner_core::mask::SecretMasker;
 use berrit_runner_core::protocol::{ErrorSummary, Job, JobReport, JobState, MIN_LOG_INTERVAL_SECS};
@@ -35,7 +36,7 @@ use zeroize::Zeroizing;
 
 use crate::cache_fs::{ActiveScopeGuard, CacheStore, ensure_dir_0700_sync, remove_dir_all_force};
 use crate::client::{ClientError, SessionManager};
-use crate::config::RunnerConfig;
+use crate::config::{IsolationModeKind, RunnerConfig};
 use crate::git::GitEngine;
 
 const MAX_RESULT_REPORT_BACKOFF_SECS: u64 = 30;
@@ -86,10 +87,14 @@ impl JobExecutor {
         }
     }
 
-    /// Executes `job` end-to-end: creates a fresh `0700` job directory, checks out `job.commit`,
-    /// restores workspace caches, detects the repository environment, runs the command inside the
-    /// configured isolation backend, streams masked logs, enforces cancellation and timeout, saves
-    /// caches regardless of exit code, and reports the terminal result.
+    /// Executes `job` end-to-end: creates a fresh `0700` job directory (deterministic
+    /// `<state_dir>/work/slot-<slot_idx>` in `ProcessGroup` mode; unique
+    /// `<state_dir>/work/job-<id>-<rand>` in `Bubblewrap` mode, where it is mounted at
+    /// `/workspace`), checks out `job.commit`, restores workspace caches, detects the repository
+    /// environment, runs the command inside the configured isolation backend, streams masked logs,
+    /// enforces cancellation and timeout, saves caches regardless of exit code, cleans up the
+    /// workspace before returning (and thus strictly before `SlotTracker::finish_job` releases
+    /// `slot_idx`), and reports the terminal result.
     ///
     /// `active_guard` must be acquired BEFORE spawning the job task and is held for the entire job
     /// lifetime so cache/git eviction can never race with this job.
@@ -97,6 +102,7 @@ impl JobExecutor {
     pub async fn execute(
         &self,
         job: Job,
+        slot_idx: usize,
         mut force_abort_rx: watch::Receiver<bool>,
         _active_guard: ActiveScopeGuard,
     ) -> JobExecutionOutcome {
@@ -110,7 +116,17 @@ impl JobExecutor {
         let mut batcher = LogBatcher::new();
         let mut next_log_send_at = start;
 
-        let work = match JobWorkDir::create(&self.config.state_dir, job.id) {
+        let work_strategy = match self.config.isolation.mode {
+            IsolationModeKind::ProcessGroup => WorkDirStrategy::Slot(slot_idx),
+            IsolationModeKind::Bubblewrap => WorkDirStrategy::PerJob(job.id),
+        };
+        let state_dir = self.config.state_dir.clone();
+        let work_res =
+            tokio::task::spawn_blocking(move || JobWorkDir::create(&state_dir, work_strategy))
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))
+                .and_then(|res| res);
+        let work = match work_res {
             Ok(w) => w,
             Err(err) => {
                 let msg = mask_string(&job, &format!("failed to create job workspace: {err}"));
@@ -341,6 +357,35 @@ impl JobExecutor {
                     return outcome;
                 }
             };
+
+        // Rewrite `.git/objects/info/alternates` to the fixed in-sandbox mountpoint after all host
+        // `git` checkout operations have completed and immediately before spawning `bwrap`, so
+        // sandboxed Git commands resolve objects via `/run/berrit-git-objects` without exposing
+        // the host `state_dir` path.
+        if matches!(isolation, IsolationMode::Bubblewrap(_))
+            && let Err(err) = rewrite_bwrap_git_alternates(&work.repo_dir).await
+        {
+            let msg = mask_string(
+                &job,
+                &format!("failed to rewrite bubblewrap git alternates: {err}"),
+            );
+            push_masked(&mut masker, &mut batcher, format!("{msg}\n").as_bytes());
+            let outcome = self
+                .finish_and_report_error(
+                    job.id,
+                    &msg,
+                    JobExecutionOutcome::ErrorReported,
+                    &mut masker,
+                    &mut batcher,
+                    start,
+                    deadline,
+                    &mut next_log_send_at,
+                    &mut force_abort_rx,
+                )
+                .await;
+            work.cleanup().await;
+            return outcome;
+        }
 
         // 5. Spawn isolated process group (+ optional bwrap --args <fd>).
         let mut spawned = match spawn_isolated_command(&spec, &work.repo_dir, &host_env) {
@@ -1103,18 +1148,23 @@ fn configure_isolation_and_env(
             );
         }
         IsolationMode::Bubblewrap(bwrap_cfg) => {
-            // Mount this job's canonical bare mirror `objects/` read-only so workdir alternates
-            // resolve for `git log`, `git status`, `git diff`, and Nix git flakes inside bwrap.
-            let objects_str = bare_objects.to_string_lossy().into_owned();
-            if !bwrap_cfg.extra_ro_binds.iter().any(|p| p == &objects_str) {
-                bwrap_cfg.extra_ro_binds.push(objects_str);
-            }
+            // Mount this job's canonical bare mirror `objects/` read-only at the fixed
+            // `/run/berrit-git-objects` sandbox mountpoint so workdir alternates resolve for
+            // `git log`, `git status`, `git diff`, and Nix git flakes inside bwrap without
+            // exposing the host `state_dir` or colliding with reserved sandbox mountpoints.
+            bwrap_cfg.git_objects_ro_bind = Some(bare_objects.to_string_lossy().into_owned());
             // Inside bwrap, `--tmpfs /tmp` provides a fresh private writable directory;
             // `<job_dir>/home` is intentionally outside the sandbox mount namespace.
             extra_env.insert("HOME".to_owned(), "/tmp".to_owned());
             extra_env.insert("TMPDIR".to_owned(), "/tmp".to_owned());
         }
     }
+}
+
+async fn rewrite_bwrap_git_alternates(repo_dir: &Path) -> io::Result<()> {
+    let alternates_path = repo_dir.join(".git/objects/info/alternates");
+    let body = format!("{BWRAP_GIT_OBJECTS_MOUNT}\n");
+    tokio::fs::write(&alternates_path, body.as_bytes()).await
 }
 
 enum CheckoutSelect {
@@ -1175,6 +1225,16 @@ impl Drop for SpawnedProcess {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkDirStrategy {
+    /// Deterministic slot directory (`<state_dir>/work/slot-<N>`) for `ProcessGroup` mode so
+    /// build tools observe a stable checkout path across jobs while still wiping state per job.
+    Slot(usize),
+    /// Per-job unique host directory (`<state_dir>/work/job-<id>-<rand>`) for `Bubblewrap` mode
+    /// (always bind-mounted at `/workspace` inside the sandbox).
+    PerJob(i64),
+}
+
 /// Fresh `0700` per-job directory containing `repo/`, `home/`, and `tmp/`, automatically cleaned
 /// up on drop or explicit async `cleanup()`.
 struct JobWorkDir {
@@ -1186,20 +1246,31 @@ struct JobWorkDir {
 }
 
 impl JobWorkDir {
-    fn create(state_dir: &Path, job_id: i64) -> io::Result<Self> {
+    fn create(state_dir: &Path, strategy: WorkDirStrategy) -> io::Result<Self> {
         let work_base = state_dir.join("work");
         ensure_dir_0700_sync(&work_base)?;
         let canonical_base = fs::canonicalize(&work_base)?;
 
-        let mut rand_bytes = [0u8; 8];
-        getrandom::fill(&mut rand_bytes).map_err(|err| io::Error::other(err.to_string()))?;
-        let mut suffix = String::with_capacity(16);
-        for b in rand_bytes {
-            use std::fmt::Write as _;
-            let _ = write!(&mut suffix, "{b:02x}");
-        }
-
-        let root = canonical_base.join(format!("job-{job_id}-{suffix}"));
+        let root = match strategy {
+            WorkDirStrategy::Slot(slot_idx) => {
+                let slot_root = canonical_base.join(format!("slot-{slot_idx}"));
+                // Remove any pre-existing stale directory, file, or symlink at `slot-<N>` without
+                // following symlinks before creating a fresh exclusive `0700` slot workspace.
+                remove_dir_all_force(&slot_root)?;
+                slot_root
+            }
+            WorkDirStrategy::PerJob(job_id) => {
+                let mut rand_bytes = [0u8; 8];
+                getrandom::fill(&mut rand_bytes)
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                let mut suffix = String::with_capacity(16);
+                for b in rand_bytes {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut suffix, "{b:02x}");
+                }
+                canonical_base.join(format!("job-{job_id}-{suffix}"))
+            }
+        };
         fs::create_dir(&root)?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
 
@@ -1736,35 +1807,139 @@ fn build_error_report(message: &str, log: Option<String>) -> JobReport {
 
 #[cfg(test)]
 mod tests {
-    use berrit_runner_core::execution::BubblewrapConfig;
+    use berrit_runner_core::execution::{BWRAP_WORKDIR_MOUNT, BubblewrapConfig, RepoEnv};
     use tempfile::tempdir;
 
     use super::*;
 
     #[test]
-    fn bubblewrap_configuration_mounts_bare_objects_readonly_deduplicated() {
+    fn bubblewrap_configuration_uses_fixed_git_objects_mount_including_under_workspace() {
         let dir = tempdir().unwrap();
-        let work = JobWorkDir::create(dir.path(), 42).unwrap();
-        let bare_objects = Path::new("/var/lib/berrit/scopes/acme/web/repo-sha1.git/objects");
+        let work = JobWorkDir::create(dir.path(), WorkDirStrategy::PerJob(42)).unwrap();
 
-        let mut isolation = IsolationMode::Bubblewrap(BubblewrapConfig::default());
-        let mut extra_env = BTreeMap::new();
-        configure_isolation_and_env(&mut isolation, &mut extra_env, &work, bare_objects);
-        // Calling a second time must not duplicate the bind mount.
-        configure_isolation_and_env(&mut isolation, &mut extra_env, &work, bare_objects);
+        for host_bare_objects in [
+            "/var/lib/berrit/scopes/acme/web/repo-sha1.git/objects",
+            "/workspace/state/scopes/acme/web/repo-sha1.git/objects",
+            "/dev/shm/state/scopes/acme/web/repo-sha1.git/objects",
+        ] {
+            let bare_objects = Path::new(host_bare_objects);
+            let mut isolation = IsolationMode::Bubblewrap(BubblewrapConfig::default());
+            let mut extra_env = BTreeMap::new();
+            configure_isolation_and_env(&mut isolation, &mut extra_env, &work, bare_objects);
 
-        let IsolationMode::Bubblewrap(cfg) = isolation else {
-            panic!("expected Bubblewrap isolation");
-        };
+            let IsolationMode::Bubblewrap(ref cfg) = isolation else {
+                panic!("expected Bubblewrap isolation");
+            };
+            assert!(
+                !cfg.extra_ro_binds.iter().any(|p| p == host_bare_objects),
+                "bare_objects must not be pushed into extra_ro_binds"
+            );
+            assert_eq!(cfg.git_objects_ro_bind.as_deref(), Some(host_bare_objects));
+            assert_eq!(extra_env.get("HOME").map(String::as_str), Some("/tmp"));
+            assert_eq!(extra_env.get("TMPDIR").map(String::as_str), Some("/tmp"));
+
+            let workdir_str = work.repo_dir.to_string_lossy().into_owned();
+            let spec = build_execution_command(
+                &isolation,
+                RepoEnv::BareShell,
+                &workdir_str,
+                "git rev-parse HEAD",
+                &extra_env,
+            )
+            .expect("bwrap command must succeed for canonical host bare_objects under any prefix");
+            assert!(
+                spec.args.windows(3).any(|w| {
+                    w[0] == "--ro-bind"
+                        && w[1] == host_bare_objects
+                        && w[2] == BWRAP_GIT_OBJECTS_MOUNT
+                }),
+                "missing fixed git objects mount in {:?}",
+                spec.args
+            );
+            assert!(
+                spec.args.windows(3).any(|w| w[0] == "--bind"
+                    && w[1] == workdir_str
+                    && w[2] == BWRAP_WORKDIR_MOUNT),
+                "missing /workspace workdir bind in {:?}",
+                spec.args
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rewrite_bwrap_git_alternates_replaces_host_path_with_fixed_mount() {
+        let dir = tempdir().unwrap();
+        let alt_dir = dir.path().join(".git/objects/info");
+        fs::create_dir_all(&alt_dir).unwrap();
+        let alt_file = alt_dir.join("alternates");
+        fs::write(
+            &alt_file,
+            "/workspace/state/scopes/acme/web/repo-sha1.git/objects\n",
+        )
+        .unwrap();
+
+        rewrite_bwrap_git_alternates(dir.path()).await.unwrap();
         assert_eq!(
-            cfg.extra_ro_binds
-                .iter()
-                .filter(|p| p.as_str() == bare_objects.to_string_lossy())
-                .count(),
-            1
+            fs::read_to_string(&alt_file).unwrap(),
+            format!("{BWRAP_GIT_OBJECTS_MOUNT}\n")
         );
-        assert_eq!(extra_env.get("HOME").map(String::as_str), Some("/tmp"));
-        assert_eq!(extra_env.get("TMPDIR").map(String::as_str), Some("/tmp"));
+    }
+
+    #[test]
+    fn job_workdir_slot_strategy_replaces_stale_readonly_and_symlinks_safely() {
+        let state = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_keep = outside.path().join("must-survive.txt");
+        fs::write(&outside_keep, "untouched").unwrap();
+
+        let work_base = state.path().join("work");
+        fs::create_dir_all(&work_base).unwrap();
+        let slot_path = work_base.join("slot-0");
+
+        // 1. Pre-existing symlink at `work/slot-0` must be unlinked without following it.
+        std::os::unix::fs::symlink(outside.path(), &slot_path).unwrap();
+        {
+            let work = JobWorkDir::create(state.path(), WorkDirStrategy::Slot(0)).unwrap();
+            assert_eq!(
+                work.root.file_name().and_then(|n| n.to_str()),
+                Some("slot-0")
+            );
+            assert!(
+                !fs::symlink_metadata(&work.root)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            for d in [&work.root, &work.repo_dir, &work.home_dir, &work.tmp_dir] {
+                assert_eq!(fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700);
+            }
+            assert_eq!(fs::read_to_string(&outside_keep).unwrap(), "untouched");
+        }
+        // Drop cleaned up `slot-0`.
+        assert!(fs::symlink_metadata(&slot_path).is_err());
+
+        // 2. Stale read-only 0555/0444 tree at `work/slot-0` must be wiped before fresh creation.
+        let stale_sub = slot_path.join("repo/locked");
+        fs::create_dir_all(&stale_sub).unwrap();
+        let stale_file = stale_sub.join("old.txt");
+        fs::write(&stale_file, "stale-data").unwrap();
+        fs::set_permissions(&stale_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&stale_sub, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&slot_path, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let work = JobWorkDir::create(state.path(), WorkDirStrategy::Slot(0)).unwrap();
+        assert!(!work.repo_dir.join("locked").exists());
+        assert_eq!(
+            fs::metadata(&work.root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        drop(work);
+        assert!(fs::symlink_metadata(&slot_path).is_err());
+
+        // 3. PerJob strategy creates unique `job-<id>-<hex>` directory.
+        let per_job = JobWorkDir::create(state.path(), WorkDirStrategy::PerJob(42)).unwrap();
+        let name = per_job.root.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("job-42-"), "got {name}");
     }
 
     #[test]

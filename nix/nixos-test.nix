@@ -210,7 +210,8 @@ pkgs.testers.runNixOSTest {
             assert needle not in toml_text, f"secret/forbidden token {needle!r} leaked into {toml_paths[0]}: {toml_text}"
 
     # 5. Execute Job 1 on alpha (process-group): verify nix & direnv work under ProtectSystem=strict,
-    #    daemon-only extraEnvironment vars are scrubbed from jobs, cache populates, and OIDC token is masked.
+    #    deterministic work/slot-0/repo checkout path, daemon-only extraEnvironment vars are scrubbed
+    #    from jobs, cache populates (with historical mtime), and OIDC token is masked.
     alpha_oidc_1 = "eyJ_ALPHA_SECRET_OIDC_TOKEN_11111"
     alpha_cred_1 = "berrit_alpha_cred_1"
     post_json("/_test/jobs", {
@@ -222,17 +223,21 @@ pkgs.testers.runNixOSTest {
         "oidc_token": alpha_oidc_1,
         "credential": alpha_cred_1,
         "run": (
+            "printf 'PWD=%s\\n' \"$PWD\" && "
+            "printf 'leak' > untracked-leak.txt && "
             "nix --version && "
             "printf 'DIRENV_VER=%s\\n' \"$(direnv --version)\" && "
             "test -z \"$DAEMON_ONLY_SENTINEL\" && "
             "test -z \"$RUST_LOG\" && "
             "printf 'DAEMON_SCRUBBED=yes\\n' && "
             "mkdir -p target && printf 'alpha-cached-v1' > target/artifact.txt && "
+            "touch -d @1700000000 target/artifact.txt && "
             "printf 'OIDC=%s\\n' \"$BERRIT_OIDC_TOKEN\" && cat hello.txt"
         ),
     })
     job1 = wait_for_job(1)
     assert job1["exit"] == 0 and job1["error"] is None, job1
+    assert "PWD=/var/lib/berrit-runner/alpha/work/slot-0/repo\n" in job1["combined_log"], job1
     assert "nix (Nix)" in job1["combined_log"], job1
     assert "DIRENV_VER=" in job1["combined_log"] and "DIRENV_VER=\n" not in job1["combined_log"], job1
     assert "DAEMON_SCRUBBED=yes" in job1["combined_log"], job1
@@ -243,7 +248,8 @@ pkgs.testers.runNixOSTest {
     assert alpha_oidc_1 not in job1["streamed_log"], job1
     assert alpha_cred_1 not in job1["combined_log"], job1
 
-    # 6. Execute Job 2 on alpha: verify cached artifact restored across runs + masking.
+    # 6. Execute Job 2 on alpha: verify identical slot-0/repo path, untracked files wiped,
+    #    cached artifact restored with preserved mtime, and masking.
     alpha_oidc_2 = "eyJ_ALPHA_SECRET_OIDC_TOKEN_22222"
     alpha_cred_2 = "berrit_alpha_cred_2"
     post_json("/_test/jobs", {
@@ -254,12 +260,20 @@ pkgs.testers.runNixOSTest {
         "keep_scopes": ["acme/demo"],
         "oidc_token": alpha_oidc_2,
         "credential": alpha_cred_2,
-        "run": "printf 'RESTORED=%s\\nOIDC2=%s\\n' \"$(cat target/artifact.txt)\" \"$BERRIT_OIDC_TOKEN\"",
+        "run": (
+            "printf 'PWD=%s\\n' \"$PWD\" && "
+            "! test -e untracked-leak.txt && printf 'WIPED=yes\\n' && "
+            "printf 'RESTORED=%s\\nMTIME=%s\\nOIDC2=%s\\n' "
+            "\"$(cat target/artifact.txt)\" \"$(stat -c '%Y' target/artifact.txt)\" \"$BERRIT_OIDC_TOKEN\""
+        ),
     })
     job2 = wait_for_job(2)
     assert job2["exit"] == 0 and job2["error"] is None, job2
     assert "##[group]Restore cache" in job2["combined_log"], job2
+    assert "PWD=/var/lib/berrit-runner/alpha/work/slot-0/repo\n" in job2["combined_log"], job2
+    assert "WIPED=yes" in job2["combined_log"], job2
     assert "RESTORED=alpha-cached-v1" in job2["combined_log"], job2
+    assert "MTIME=1700000000" in job2["combined_log"], job2
     assert "OIDC2=***" in job2["combined_log"], job2
     assert alpha_oidc_2 not in job2["combined_log"], job2
     assert alpha_cred_2 not in job2["combined_log"], job2
@@ -274,6 +288,11 @@ pkgs.testers.runNixOSTest {
         "oidc_token": beta_oidc,
         "credential": beta_cred,
         "run": (
+            "printf 'PWD=%s\\n' \"$PWD\" && "
+            "test \"$PWD\" = /workspace && "
+            "printf 'ALT=%s\\n' \"$(cat .git/objects/info/alternates)\" && "
+            "test \"$(cat .git/objects/info/alternates)\" = /run/berrit-git-objects && "
+            "git rev-parse HEAD && "
             "git status --short && "
             "git log -1 --format='COMMIT:%s' && "
             "nix --version && "
@@ -281,6 +300,7 @@ pkgs.testers.runNixOSTest {
             "! test -e /run/secrets/beta/ml.key && "
             "! test -e /run/secrets && "
             "! test -e /var/lib/berrit-runner/alpha && "
+            "! test -e /var/lib/berrit-runner/beta && "
             "! test -e /run/credentials && "
             "printf 'BWRAP_ISOLATION_OK=yes\\n' && "
             "grep -zaq \"^BERRIT_OIDC_TOKEN=$BERRIT_OIDC_TOKEN$\" /proc/self/environ && "
@@ -323,6 +343,8 @@ pkgs.testers.runNixOSTest {
         )
         observed_bwrap = out.splitlines()
         assert "--args" in observed_bwrap, f"bwrap must pass env via --args <fd>: {observed_bwrap}"
+        assert "/run/berrit-git-objects" in observed_bwrap, f"bwrap must bind git objects to /run/berrit-git-objects: {observed_bwrap}"
+        assert "/workspace" in observed_bwrap, f"bwrap must bind workdir to /workspace: {observed_bwrap}"
         assert "--setenv" not in observed_bwrap, f"bwrap cmdline must not contain --setenv: {observed_bwrap}"
         assert "--clearenv" not in observed_bwrap, f"bwrap cmdline must not contain --clearenv: {observed_bwrap}"
         assert all(beta_oidc not in arg for arg in observed_bwrap), f"bwrap cmdline leaked OIDC token: {observed_bwrap}"
@@ -336,6 +358,8 @@ pkgs.testers.runNixOSTest {
 
     job3 = wait_for_job(3)
     assert job3["exit"] == 0 and job3["error"] is None, job3
+    assert "PWD=/workspace\n" in job3["combined_log"], job3
+    assert "ALT=/run/berrit-git-objects\n" in job3["combined_log"], job3
     assert "COMMIT:initial demo commit" in job3["combined_log"], job3
     assert "nix (Nix)" in job3["combined_log"], job3
     assert "BWRAP_ISOLATION_OK=yes" in job3["combined_log"], job3

@@ -28,7 +28,9 @@ use berrit_runner::config::{
 use berrit_runner::daemon::{self, DaemonExit};
 use berrit_runner_core::cache::scope_root_dir;
 use berrit_runner_core::crypto::{Holder, RunnerPublicKeys};
-use berrit_runner_core::execution::BARE_SHELL_NOTICE;
+use berrit_runner_core::execution::{
+    BARE_SHELL_NOTICE, BWRAP_GIT_OBJECTS_MOUNT, BWRAP_WORKDIR_MOUNT,
+};
 use berrit_runner_core::protocol::{
     CacheScope, CacheSpec, Capacity, CommitId, ErrorDetail, ErrorEnvelope, Job, JobOutcome,
     JobReport, JobState, JobStateResponse, Keep, NextResponse, RepoPath, ServerUrl, SessionNonce,
@@ -1722,8 +1724,8 @@ async fn e2e_bubblewrap_isolation_and_cmdline_redaction() {
         1001,
         "acme/sandbox",
         commits[0].clone(),
-        "printf 'CONTENT=%s\\nOIDC_LEN=%s\\nHOST_VAR=%s\\n' \
-            \"$(cat ok.txt)\" \"${#BERRIT_OIDC_TOKEN}\" \"${CARGO_MANIFEST_DIR:-unset}\" && \
+        "printf 'PWD=%s\\nCONTENT=%s\\nOIDC_LEN=%s\\nHOST_VAR=%s\\n' \
+            \"$PWD\" \"$(cat ok.txt)\" \"${#BERRIT_OIDC_TOKEN}\" \"${CARGO_MANIFEST_DIR:-unset}\" && \
          touch .bwrap-ready && \
          i=0; while [ ! -e .bwrap-go ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i+1)); done; \
          [ -e .bwrap-go ]",
@@ -1782,6 +1784,10 @@ async fn e2e_bubblewrap_isolation_and_cmdline_redaction() {
     let _ = daemon_handle.await.unwrap().unwrap();
 
     let log = env.server.state.lock().unwrap().combined_job_log(1001);
+    assert!(
+        log.contains(&format!("PWD={BWRAP_WORKDIR_MOUNT}\n")),
+        "{log}"
+    );
     assert!(log.contains("CONTENT=inside-bwrap"), "{log}");
     assert!(log.contains(&format!("OIDC_LEN={oidc_len}")), "{log}");
     assert!(log.contains("HOST_VAR=unset"), "{log}");
@@ -1790,6 +1796,18 @@ async fn e2e_bubblewrap_isolation_and_cmdline_redaction() {
     assert!(
         cmdline.iter().any(|a| a == "--args"),
         "bwrap must receive env via --args <fd>: {cmdline:?}"
+    );
+    assert!(
+        cmdline
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[2] == BWRAP_GIT_OBJECTS_MOUNT),
+        "bwrap must mount git objects at {BWRAP_GIT_OBJECTS_MOUNT}: {cmdline:?}"
+    );
+    assert!(
+        cmdline
+            .windows(2)
+            .any(|w| w[0] == "--chdir" && w[1] == BWRAP_WORKDIR_MOUNT),
+        "bwrap must chdir to {BWRAP_WORKDIR_MOUNT}: {cmdline:?}"
     );
     assert!(
         !cmdline.iter().any(|a| a == "--setenv" || a == "--clearenv"),
@@ -1970,15 +1988,22 @@ async fn e2e_bubblewrap_git_log_and_status_via_bare_objects_ro_bind() {
         &[("first.txt", "one\n"), ("second.txt", "two\n")],
     );
 
+    let state_dir_str = env.state_dir.to_string_lossy().into_owned();
+    let run_cmd = format!(
+        "git status --short && \
+         printf 'HEAD=%s\\n' \"$(git rev-parse HEAD)\" && \
+         git log --format='MSG:%s' -n 2 && \
+         git log -1 --format='LAST:%s' && \
+         alt=$(cat .git/objects/info/alternates) && \
+         printf 'ALT=%s\\n' \"$alt\" && \
+         if [ -e '{state_dir_str}' ]; then echo HOST_STATE_VISIBLE; exit 1; else echo HOST_STATE_HIDDEN; fi && \
+         if touch \"$alt/ro-probe\" 2>/dev/null; then echo ALT_WRITABLE; exit 1; else echo ALT_READONLY; fi"
+    );
     let job = env.make_job(
         1201,
         "acme/bwrap-git",
         commits[1].clone(),
-        "git status --short && \
-         printf 'HEAD=%s\\n' \"$(git rev-parse HEAD)\" && \
-         git log --format='MSG:%s' -n 2 && \
-         alt=$(cat .git/objects/info/alternates) && \
-         if touch \"$alt/ro-probe\" 2>/dev/null; then echo ALT_WRITABLE; exit 1; else echo ALT_READONLY; fi",
+        &run_cmd,
         Trigger::Push,
     );
     env.server.state.lock().unwrap().enqueue_job(job);
@@ -2015,6 +2040,17 @@ async fn e2e_bubblewrap_git_log_and_status_via_bare_objects_ro_bind() {
     assert!(log.contains(&format!("HEAD={}", commits[1])), "{log}");
     assert!(log.contains("MSG:commit 1"), "{log}");
     assert!(log.contains("MSG:commit 0"), "{log}");
+    assert!(log.contains("LAST:commit 1"), "{log}");
+    assert!(
+        log.contains(&format!("ALT={BWRAP_GIT_OBJECTS_MOUNT}\n")),
+        "alternates inside bwrap must point to {BWRAP_GIT_OBJECTS_MOUNT}: {log}"
+    );
+    assert!(
+        !log.contains(&state_dir_str),
+        "host state_dir {state_dir_str:?} must not leak into sandbox alternates/log: {log}"
+    );
+    assert!(log.contains("HOST_STATE_HIDDEN"), "{log}");
+    assert!(!log.contains("HOST_STATE_VISIBLE"), "{log}");
     assert!(log.contains("ALT_READONLY"), "{log}");
     assert!(!log.contains("ALT_WRITABLE"), "{log}");
 }
@@ -2038,13 +2074,20 @@ async fn e2e_readonly_0555_workdir_and_cache_cleanup_plus_startup_sweep() {
         &[("f.txt", "keep\n")],
     );
 
-    // Seed a stale `0555` job workspace BEFORE daemon startup to verify startup sweep cleans it.
-    let stale_ro_dir = env.state_dir.join("work/job-9999-stale/repo/locked");
-    fs::create_dir_all(&stale_ro_dir).unwrap();
-    let stale_ro_file = stale_ro_dir.join("data.txt");
-    fs::write(&stale_ro_file, "stale").unwrap();
-    fs::set_permissions(&stale_ro_file, fs::Permissions::from_mode(0o444)).unwrap();
-    fs::set_permissions(&stale_ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // Seed stale `0555` `job-*` and `slot-*` workspaces BEFORE daemon startup to verify startup
+    // sweep cleans both naming conventions cleanly.
+    for stale_name in ["job-9999-stale", "slot-99"] {
+        let stale_ro_dir = env
+            .state_dir
+            .join("work")
+            .join(stale_name)
+            .join("repo/locked");
+        fs::create_dir_all(&stale_ro_dir).unwrap();
+        let stale_ro_file = stale_ro_dir.join("data.txt");
+        fs::write(&stale_ro_file, "stale").unwrap();
+        fs::set_permissions(&stale_ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&stale_ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }
 
     // Job 1 creates 0555 directories and 0444 files in both workdir and cached `target/`.
     let mut job1 = env.make_job(
@@ -2085,10 +2128,14 @@ async fn e2e_readonly_0555_workdir_and_cache_cleanup_plus_startup_sweep() {
         .await;
     assert_eq!(r1.outcome(), &JobOutcome::Exit(0));
 
-    // Startup sweep removed the stale dir AND post-job cleanup removed job 1301's 0555 workdir.
+    // Startup sweep removed the stale dirs AND post-job cleanup removed job 1301's 0555 workdir.
     assert!(
         !env.state_dir.join("work/job-9999-stale").exists(),
         "startup sweep must remove stale 0555 job-* workdir"
+    );
+    assert!(
+        !env.state_dir.join("work/slot-99").exists(),
+        "startup sweep must remove stale 0555 slot-* workdir"
     );
     wait_until(
         Duration::from_secs(10),
@@ -2097,9 +2144,11 @@ async fn e2e_readonly_0555_workdir_and_cache_cleanup_plus_startup_sweep() {
             fs::read_dir(env.state_dir.join("work"))
                 .ok()
                 .is_none_or(|entries| {
-                    entries
-                        .flatten()
-                        .all(|e| !e.file_name().to_string_lossy().starts_with("job-"))
+                    entries.flatten().all(|e| {
+                        let name = e.file_name();
+                        let name = name.to_string_lossy();
+                        !name.starts_with("job-") && !name.starts_with("slot-")
+                    })
                 })
         },
     )
@@ -3175,4 +3224,202 @@ async fn e2e_cache_preserves_0444_mode_and_skips_0000_subdir_gracefully() {
     assert!(log2.contains("MOD=go-mod-ro"), "{log2}");
     assert!(log2.contains("SIB=sib-ok"), "{log2}");
     assert!(log2.contains("LOCKED_SKIPPED_OK"), "{log2}");
+}
+
+#[tokio::test]
+async fn e2e_bubblewrap_stable_workspace_path_across_consecutive_jobs() {
+    if !bwrap_user_namespaces_available() {
+        eprintln!("skipping bubblewrap stable workspace e2e test: user namespaces unavailable");
+        return;
+    }
+
+    let env = TestEnv::new().await;
+    let commits = create_git_repo(
+        &env.repos_root,
+        "acme",
+        "bwrap-stable",
+        false,
+        &[("v.txt", "one\n"), ("v.txt", "two\n")],
+    );
+
+    let paths: Vec<RepoPath> = vec!["target".parse().unwrap()];
+    let mut job1 = env.make_job(
+        2301,
+        "acme/bwrap-stable",
+        commits[0].clone(),
+        "printf 'PWD=%s\\nHEAD=%s\\n' \"$PWD\" \"$(git rev-parse HEAD)\" && \
+         printf 'ephemeral' > untracked-leak.txt && \
+         mkdir -p target && printf 'cached-v1' > target/stamp.txt && \
+         touch -d @1700000000 target/stamp.txt",
+        Trigger::Push,
+    );
+    job1.cache.paths = paths.clone();
+
+    let mut job2 = env.make_job(
+        2302,
+        "acme/bwrap-stable",
+        commits[1].clone(),
+        "printf 'PWD=%s\\nHEAD=%s\\n' \"$PWD\" \"$(git rev-parse HEAD)\" && \
+         if [ -e untracked-leak.txt ]; then echo LEAK_BUG; exit 1; else echo CLEAN_OK; fi && \
+         printf 'RESTORED=%s\\nMTIME=%s\\n' \"$(cat target/stamp.txt)\" \"$(stat -c '%Y' target/stamp.txt)\"",
+        Trigger::Push,
+    );
+    job2.cache.paths = paths;
+
+    {
+        let mut guard = env.server.state.lock().unwrap();
+        guard.keep_scopes = vec!["acme/bwrap-stable".parse().unwrap()];
+        guard.enqueue_job(job1);
+        guard.enqueue_job(job2);
+    }
+
+    let (tx, rx) = oneshot::channel();
+    let mut cfg = env.base_config();
+    cfg.isolation = IsolationSettings {
+        mode: IsolationModeKind::Bubblewrap,
+        bubblewrap: BubblewrapSettings {
+            bind_nix_store: Path::new("/nix/store").exists(),
+            bind_nix_daemon: false,
+            share_net: true,
+            use_nixos_defaults: true,
+            extra_ro_binds: Vec::new(),
+        },
+    };
+    let daemon_handle = tokio::spawn(async move {
+        daemon::run_with_shutdown(cfg, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+
+    assert_eq!(
+        env.server
+            .wait_for_result(2301, Duration::from_secs(15))
+            .await
+            .outcome(),
+        &JobOutcome::Exit(0)
+    );
+    assert_eq!(
+        env.server
+            .wait_for_result(2302, Duration::from_secs(15))
+            .await
+            .outcome(),
+        &JobOutcome::Exit(0)
+    );
+
+    let _ = tx.send(());
+    let _ = daemon_handle.await.unwrap().unwrap();
+
+    let guard = env.server.state.lock().unwrap();
+    let log1 = guard.combined_job_log(2301);
+    let log2 = guard.combined_job_log(2302);
+    assert!(
+        log1.contains(&format!("PWD={BWRAP_WORKDIR_MOUNT}\n")),
+        "{log1}"
+    );
+    assert!(log1.contains(&format!("HEAD={}\n", commits[0])), "{log1}");
+    assert!(
+        log2.contains(&format!("PWD={BWRAP_WORKDIR_MOUNT}\n")),
+        "{log2}"
+    );
+    assert!(log2.contains(&format!("HEAD={}\n", commits[1])), "{log2}");
+    assert!(log2.contains("CLEAN_OK"), "{log2}");
+    assert!(log2.contains("RESTORED=cached-v1"), "{log2}");
+    assert!(log2.contains("MTIME=1700000000"), "{log2}");
+}
+
+#[tokio::test]
+async fn e2e_process_group_stable_slot_path_across_consecutive_jobs_and_wipes_untracked() {
+    let env = TestEnv::new().await;
+    let commits = create_git_repo(
+        &env.repos_root,
+        "acme",
+        "slot-stable",
+        false,
+        &[("v.txt", "one\n"), ("v.txt", "two\n")],
+    );
+
+    let paths: Vec<RepoPath> = vec!["target".parse().unwrap()];
+    let mut job1 = env.make_job(
+        2401,
+        "acme/slot-stable",
+        commits[0].clone(),
+        "printf 'PWD=%s\\n' \"$PWD\" && \
+         printf 'untracked' > untracked-from-job1.txt && \
+         mkdir -p target && printf 'slot-cached' > target/data.txt && \
+         touch -d @1700000000 target/data.txt",
+        Trigger::Push,
+    );
+    job1.cache.paths = paths.clone();
+
+    let mut job2 = env.make_job(
+        2402,
+        "acme/slot-stable",
+        commits[1].clone(),
+        "printf 'PWD=%s\\n' \"$PWD\" && \
+         if [ -e untracked-from-job1.txt ]; then echo LEAK_BUG; exit 1; else echo WIPED_OK; fi && \
+         printf 'RESTORED=%s\\nMTIME=%s\\n' \"$(cat target/data.txt)\" \"$(stat -c '%Y' target/data.txt)\"",
+        Trigger::Push,
+    );
+    job2.cache.paths = paths;
+
+    {
+        let mut guard = env.server.state.lock().unwrap();
+        guard.keep_scopes = vec!["acme/slot-stable".parse().unwrap()];
+        guard.enqueue_job(job1);
+        guard.enqueue_job(job2);
+    }
+
+    let (tx, rx) = oneshot::channel();
+    let cfg = env.base_config();
+    assert_eq!(cfg.capacity, Capacity::ONE);
+    assert_eq!(cfg.isolation.mode, IsolationModeKind::ProcessGroup);
+    let daemon_handle = tokio::spawn(async move {
+        daemon::run_with_shutdown(cfg, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+
+    assert_eq!(
+        env.server
+            .wait_for_result(2401, Duration::from_secs(15))
+            .await
+            .outcome(),
+        &JobOutcome::Exit(0)
+    );
+    assert_eq!(
+        env.server
+            .wait_for_result(2402, Duration::from_secs(15))
+            .await
+            .outcome(),
+        &JobOutcome::Exit(0)
+    );
+
+    let _ = tx.send(());
+    let _ = daemon_handle.await.unwrap().unwrap();
+
+    let expected_pwd = fs::canonicalize(&env.state_dir)
+        .unwrap()
+        .join("work/slot-0/repo");
+    let expected_line = format!("PWD={}\n", expected_pwd.display());
+
+    let guard = env.server.state.lock().unwrap();
+    let log1 = guard.combined_job_log(2401);
+    let log2 = guard.combined_job_log(2402);
+    assert!(
+        log1.contains(&expected_line),
+        "expected {expected_line:?} in {log1}"
+    );
+    assert!(
+        log2.contains(&expected_line),
+        "expected {expected_line:?} in {log2}"
+    );
+    assert!(log2.contains("WIPED_OK"), "{log2}");
+    assert!(log2.contains("RESTORED=slot-cached"), "{log2}");
+    assert!(log2.contains("MTIME=1700000000"), "{log2}");
+    assert!(
+        !env.state_dir.join("work/slot-0").exists(),
+        "slot-0 workdir must be cleaned up after job completion"
+    );
 }

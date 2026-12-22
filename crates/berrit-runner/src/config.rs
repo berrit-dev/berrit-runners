@@ -8,7 +8,9 @@ use std::str::FromStr;
 
 use berrit_runner_core::cache::STALE_CACHE_SECS;
 use berrit_runner_core::crypto::{CryptoError, RunnerKeypair};
-use berrit_runner_core::execution::{BubblewrapConfig, IsolationMode, NIXOS_DEFAULT_RO_BINDS};
+use berrit_runner_core::execution::{
+    BubblewrapConfig, ExecutionError, IsolationMode, NIXOS_DEFAULT_RO_BINDS, validate_bwrap_ro_bind,
+};
 use berrit_runner_core::protocol::{
     Capacity, DEFAULT_HEARTBEAT_SECS, MAX_POLL_TIMEOUT_SECS, ServerUrl,
 };
@@ -160,6 +162,7 @@ impl BubblewrapSettings {
             bind_nix_store,
             bind_nix_daemon,
             extra_ro_binds,
+            git_objects_ro_bind: None,
             share_net: self.share_net,
         }
     }
@@ -519,23 +522,16 @@ fn read_runner_id_file(path: &Path) -> Result<Uuid, ConfigError> {
 }
 
 fn validate_bind_path(path: &str) -> Result<(), ConfigError> {
-    let err = |reason: &'static str| ConfigError::InvalidBindPath {
-        path: path.to_owned(),
-        reason,
-    };
-    if path.is_empty() {
-        return Err(err("must not be empty"));
-    }
-    if path.contains('\0') {
-        return Err(err("must not contain NUL bytes"));
-    }
-    if !path.starts_with('/') {
-        return Err(err("must be absolute"));
-    }
-    if path.split('/').any(|seg| seg == "..") {
-        return Err(err("must not contain `..` traversal components"));
-    }
-    Ok(())
+    validate_bwrap_ro_bind(path).map_err(|err| match err {
+        ExecutionError::InvalidPath { path, reason } => {
+            ConfigError::InvalidBindPath { path, reason }
+        }
+        ExecutionError::InvalidCredential { reason }
+        | ExecutionError::InvalidEnvEntry { reason, .. } => ConfigError::InvalidBindPath {
+            path: path.to_owned(),
+            reason,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -703,6 +699,7 @@ extra_ro_binds = ["/etc/ssl", "/bin"]
                 bind_nix_daemon: false,
                 share_net: false,
                 extra_ro_binds: vec!["/etc/ssl".to_owned(), "/bin".to_owned()],
+                git_objects_ro_bind: None,
             })
         );
     }
@@ -748,6 +745,99 @@ extra_ro_binds = ["/etc/ssl", "/bin"]
             settings.to_core_config_with_exists(true, |p| p == Path::new("/nix/store"));
         assert!(single_user_nix.bind_nix_store);
         assert!(!single_user_nix.bind_nix_daemon);
+        assert!(single_user_nix.git_objects_ro_bind.is_none());
+    }
+
+    #[test]
+    fn extra_ro_binds_validation_rejects_reserved_and_malformed_paths_on_load() {
+        for bad_path in [
+            "",
+            "relative/path",
+            "/",
+            "//",
+            "/etc/ssl/",
+            "/etc//ssl",
+            "/etc/./ssl",
+            "/etc/../secret",
+            "/opt/bad\0path",
+            "/opt/bad\npath",
+            "/opt/bad\rpath",
+            "/opt/bad\tpath",
+            "/opt/bad\x1fpath",
+            "/opt/bad\x7fpath",
+            "/proc",
+            "/proc/self",
+            "/dev",
+            "/dev/shm",
+            "/tmp",
+            "/workspace",
+            "/workspace/shared",
+            "/run/berrit-git-objects",
+            "/run/berrit-git-objects/sub",
+            "/nix/store",
+            "/nix/store/abc-foo",
+            "/nix/var/nix/daemon-socket",
+            "/nix/var/nix/daemon-socket/socket",
+        ] {
+            let mut file = base_file_config();
+            file.isolation = Some(IsolationSettings {
+                mode: IsolationModeKind::Bubblewrap,
+                bubblewrap: BubblewrapSettings {
+                    extra_ro_binds: vec![bad_path.to_owned()],
+                    ..BubblewrapSettings::default()
+                },
+            });
+            assert!(
+                matches!(
+                    RunnerConfig::resolve(Some(file), ConfigOverrides::default()),
+                    Err(ConfigError::InvalidBindPath { .. })
+                ),
+                "extra_ro_binds path {bad_path:?} must be rejected on startup"
+            );
+        }
+
+        for ok_path in [
+            "/opt/tools",
+            "/workspace2",
+            "/tmp/shared",
+            "/run/berrit-git-objects2",
+            "/run/current-system/sw",
+            "/nix",
+            "/nix/store-extra",
+            "/etc/ssl",
+        ] {
+            let mut file = base_file_config();
+            file.isolation = Some(IsolationSettings {
+                mode: IsolationModeKind::Bubblewrap,
+                bubblewrap: BubblewrapSettings {
+                    extra_ro_binds: vec![ok_path.to_owned()],
+                    ..BubblewrapSettings::default()
+                },
+            });
+            assert!(
+                RunnerConfig::resolve(Some(file), ConfigOverrides::default()).is_ok(),
+                "valid extra_ro_binds path {ok_path:?} should be accepted"
+            );
+        }
+
+        // External TOML cannot inject internal `git_objects_ro_bind` (`deny_unknown_fields`).
+        let dir = tempdir().unwrap();
+        let toml_path = dir.path().join("inject.toml");
+        fs::write(
+            &toml_path,
+            r#"
+[isolation]
+mode = "bubblewrap"
+
+[isolation.bubblewrap]
+git_objects_ro_bind = "/etc"
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            FileConfig::from_file(&toml_path),
+            Err(ConfigError::ParseConfig { .. })
+        ));
     }
 
     proptest! {

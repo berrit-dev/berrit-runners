@@ -24,6 +24,7 @@ const LAST_USED_MARKER: &str = ".last_used";
 const MAX_SYMLINK_HOPS: usize = 32;
 const MAX_SYMLINK_STEPS: usize = 4096;
 const FILE_COPY_BUF_BYTES: usize = 64 * 1024;
+const COPY_FILE_RANGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Errors returned by [`CacheStore`] operations.
 #[derive(Debug, Error)]
@@ -918,7 +919,7 @@ fn copy_entry_safe(
         dst: root_dst.to_path_buf(),
         is_root: true,
     }];
-    let mut copy_buf = vec![0u8; FILE_COPY_BUF_BYTES];
+    let mut copy_buf = Vec::new();
     let mut root_created = false;
 
     while let Some(item) = stack.pop() {
@@ -1053,13 +1054,99 @@ fn copy_entry_safe(
     Ok(root_created)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KernelCopyOutcome {
+    Complete,
+    Fallback,
+}
+
+fn try_ficlone(reader: &File, writer: &File) -> bool {
+    rustix::fs::ioctl_ficlone(writer, reader).is_ok()
+}
+
+fn copy_via_copy_file_range(
+    reader: &File,
+    writer: &File,
+    expected_len: u64,
+    cancel: &AtomicBool,
+) -> Result<KernelCopyOutcome, CacheError> {
+    let mut total_copied: u64 = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CacheError::Cancelled);
+        }
+        match rustix::fs::copy_file_range(reader, None, writer, None, COPY_FILE_RANGE_CHUNK_BYTES) {
+            Ok(0) => {
+                if total_copied == 0 && expected_len > 0 {
+                    return Ok(KernelCopyOutcome::Fallback);
+                }
+                return Ok(KernelCopyOutcome::Complete);
+            }
+            Ok(n) => {
+                total_copied = total_copied.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(
+                rustix::io::Errno::XDEV
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::NOSYS
+                | rustix::io::Errno::INVAL
+                | rustix::io::Errno::PERM
+                | rustix::io::Errno::ACCESS,
+            ) => {
+                return Ok(KernelCopyOutcome::Fallback);
+            }
+            Err(err) => {
+                return Err(CacheError::Io {
+                    context: "copy file range",
+                    source: io::Error::from(err),
+                });
+            }
+        }
+    }
+}
+
+fn copy_via_buffered_io(
+    reader: &mut File,
+    writer: &mut File,
+    cancel: &AtomicBool,
+    copy_buf: &mut Vec<u8>,
+) -> Result<(), CacheError> {
+    if copy_buf.len() < FILE_COPY_BUF_BYTES {
+        copy_buf.resize(FILE_COPY_BUF_BYTES, 0);
+    }
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CacheError::Cancelled);
+        }
+        let n = match reader.read(copy_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(source) => {
+                return Err(CacheError::Io {
+                    context: "read source file bytes",
+                    source,
+                });
+            }
+        };
+        writer
+            .write_all(&copy_buf[..n])
+            .map_err(|source| CacheError::Io {
+                context: "write destination file bytes",
+                source,
+            })?;
+    }
+    Ok(())
+}
+
 fn copy_regular_file_nofollow(
     src: &Path,
     dst: &Path,
     mode: u32,
     copy_mode: CopyMode,
     cancel: &AtomicBool,
-    copy_buf: &mut [u8],
+    copy_buf: &mut Vec<u8>,
 ) -> Result<bool, CacheError> {
     #[allow(clippy::cast_possible_wrap)]
     let open_flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32;
@@ -1112,6 +1199,10 @@ fn copy_regular_file_nofollow(
         return Ok(false);
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CacheError::Cancelled);
+    }
+
     let mut writer = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1121,25 +1212,32 @@ fn copy_regular_file_nofollow(
             context: "create destination file during safe copy",
             source,
         })?;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(writer);
-            let _ = fs::remove_file(dst);
-            return Err(CacheError::Cancelled);
+
+    if cancel.load(Ordering::Relaxed) {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(CacheError::Cancelled);
+    }
+
+    // Fast copy hierarchy on the already-verified file descriptors (zero path TOCTOU):
+    // 1. CoW reflink (`FICLONE`, O(1) on btrfs/xfs/bcachefs),
+    // 2. Chunked in-kernel `copy_file_range` (4 MiB chunks with cooperative cancel checks),
+    // 3. 64 KiB buffered `read`/`write_all` fallback.
+    let copy_res = if try_ficlone(&reader, &writer) {
+        Ok(())
+    } else {
+        match copy_via_copy_file_range(&reader, &writer, opened_meta.len(), cancel) {
+            Ok(KernelCopyOutcome::Complete) => Ok(()),
+            Ok(KernelCopyOutcome::Fallback) => {
+                copy_via_buffered_io(&mut reader, &mut writer, cancel, copy_buf)
+            }
+            Err(err) => Err(err),
         }
-        let n = reader.read(copy_buf).map_err(|source| CacheError::Io {
-            context: "read source file bytes",
-            source,
-        })?;
-        if n == 0 {
-            break;
-        }
-        writer
-            .write_all(&copy_buf[..n])
-            .map_err(|source| CacheError::Io {
-                context: "write destination file bytes",
-                source,
-            })?;
+    };
+    if let Err(err) = copy_res {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(err);
     }
 
     let final_mode = match copy_mode {
@@ -1148,6 +1246,11 @@ fn copy_regular_file_nofollow(
     };
     if let Err(err) = File::set_permissions(&writer, fs::Permissions::from_mode(final_mode)) {
         warn!(path = %dst.display(), error = %err, "failed to set copied file permissions");
+    }
+    if let Ok(modified) = opened_meta.modified()
+        && let Err(err) = writer.set_times(fs::FileTimes::new().set_modified(modified))
+    {
+        warn!(path = %dst.display(), error = %err, "failed to preserve copied file mtime");
     }
     Ok(true)
 }
@@ -1949,6 +2052,252 @@ mod tests {
                     "stray staging entry left behind: {}",
                     name.to_string_lossy()
                 );
+            }
+        }
+    }
+
+    fn set_file_mtime(path: &Path, unix_secs: u64) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        let ts = UNIX_EPOCH + Duration::from_secs(unix_secs);
+        file.set_times(fs::FileTimes::new().set_modified(ts))
+            .unwrap();
+    }
+
+    fn file_mtime_secs(path: &Path) -> u64 {
+        fs::metadata(path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[tokio::test]
+    async fn save_and_restore_preserve_mtime_modes_and_multichunk_contents() {
+        let state = tempdir().unwrap();
+        let locks = Arc::new(ScopeLocks::new());
+        let store = CacheStore::new(state.path(), Arc::clone(&locks));
+        let scope: CacheScope = "acme/fast-io".parse().unwrap();
+
+        let work1 = tempdir().unwrap();
+        let target = work1.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+
+        // 1. Empty 0-byte file with historical mtime & 0644 mode.
+        let empty_path = target.join("empty.bin");
+        fs::write(&empty_path, b"").unwrap();
+        set_file_mtime(&empty_path, 1_650_000_123);
+        fs::set_permissions(&empty_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 2. Small read-only 0444 file with historical mtime.
+        let ro_path = target.join("readonly.txt");
+        fs::write(&ro_path, b"immutable-artifact").unwrap();
+        set_file_mtime(&ro_path, 1_700_000_000);
+        fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        // 3. Executable 0755 file with historical mtime.
+        let exec_path = target.join("tool.bin");
+        fs::write(&exec_path, b"#!/bin/sh\necho ok\n").unwrap();
+        set_file_mtime(&exec_path, 1_680_123_456);
+        fs::set_permissions(&exec_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 4. Multi-chunk (> 4 MiB) file exercising multiple `copy_file_range` iterations.
+        let large_len = COPY_FILE_RANGE_CHUNK_BYTES + 1024 * 1024 + 137;
+        let large_bytes: Vec<u8> = (0..large_len)
+            .map(|i| u8::try_from((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF).unwrap())
+            .collect();
+        let large_path = target.join("large.bin");
+        fs::write(&large_path, &large_bytes).unwrap();
+        set_file_mtime(&large_path, 1_600_500_042);
+        fs::set_permissions(&large_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let paths: Vec<RepoPath> = vec!["target".parse().unwrap()];
+        let save_report = store.save(&scope, &paths, work1.path()).await.unwrap();
+        assert_eq!(save_report.processed, paths);
+        assert_eq!(save_report.skipped, Vec::new());
+
+        let work2 = tempdir().unwrap();
+        let restore_report = store.restore(&scope, &paths, work2.path()).await.unwrap();
+        assert_eq!(restore_report.processed, paths);
+        assert_eq!(restore_report.skipped, Vec::new());
+
+        let r_empty = work2.path().join("target/empty.bin");
+        let r_ro = work2.path().join("target/readonly.txt");
+        let r_exec = work2.path().join("target/tool.bin");
+        let r_large = work2.path().join("target/large.bin");
+
+        assert_eq!(fs::read(&r_empty).unwrap(), b"");
+        assert_eq!(file_mtime_secs(&r_empty), 1_650_000_123);
+        assert_eq!(
+            fs::metadata(&r_empty).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        assert_eq!(fs::read(&r_ro).unwrap(), b"immutable-artifact");
+        assert_eq!(file_mtime_secs(&r_ro), 1_700_000_000);
+        assert_eq!(
+            fs::metadata(&r_ro).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+
+        assert_eq!(fs::read(&r_exec).unwrap(), b"#!/bin/sh\necho ok\n");
+        assert_eq!(file_mtime_secs(&r_exec), 1_680_123_456);
+        assert_eq!(
+            fs::metadata(&r_exec).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        assert_eq!(fs::read(&r_large).unwrap(), large_bytes);
+        assert_eq!(file_mtime_secs(&r_large), 1_600_500_042);
+        assert_eq!(
+            fs::metadata(&r_large).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        remove_dir_all_force(work1.path()).unwrap();
+        remove_dir_all_force(work2.path()).unwrap();
+        remove_dir_all_force(state.path()).unwrap();
+    }
+
+    #[test]
+    fn copy_file_range_and_buffered_helpers_copy_multichunk_and_respect_cancellation() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("src.bin");
+        let data_len = COPY_FILE_RANGE_CHUNK_BYTES + 256 * 1024 + 19;
+        let data: Vec<u8> = (0..data_len)
+            .map(|i| u8::try_from((i.wrapping_mul(17) + 3) & 0xFF).unwrap())
+            .collect();
+        fs::write(&src_path, &data).unwrap();
+
+        // 1. Direct `copy_via_copy_file_range` (with seamless fallback if FS returns Fallback).
+        let dst_range = dir.path().join("dst-range.bin");
+        let mut reader = File::open(&src_path).unwrap();
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst_range)
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let outcome =
+            copy_via_copy_file_range(&reader, &writer, data.len() as u64, &cancel).unwrap();
+        if outcome == KernelCopyOutcome::Fallback {
+            let mut buf = Vec::new();
+            copy_via_buffered_io(&mut reader, &mut writer, &cancel, &mut buf).unwrap();
+        }
+        drop(writer);
+        assert_eq!(fs::read(&dst_range).unwrap(), data);
+
+        // 2. Direct `copy_via_buffered_io` across multiple 64 KiB chunks.
+        let small_src = dir.path().join("small-src.bin");
+        let small_data: Vec<u8> = (0..(FILE_COPY_BUF_BYTES * 2 + 511))
+            .map(|i| u8::try_from(i & 0xFF).unwrap())
+            .collect();
+        fs::write(&small_src, &small_data).unwrap();
+        let dst_buf = dir.path().join("dst-buf.bin");
+        let mut reader = File::open(&small_src).unwrap();
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst_buf)
+            .unwrap();
+        let mut copy_buf = Vec::new();
+        copy_via_buffered_io(&mut reader, &mut writer, &cancel, &mut copy_buf).unwrap();
+        drop(writer);
+        assert_eq!(fs::read(&dst_buf).unwrap(), small_data);
+
+        // 3. Cooperative cancellation aborts both helpers and unlinks dst in `copy_regular_file_nofollow`.
+        let cancelled = AtomicBool::new(true);
+        let dst_cancelled = dir.path().join("dst-cancelled.bin");
+        let res = copy_regular_file_nofollow(
+            &small_src,
+            &dst_cancelled,
+            0o644,
+            CopyMode::SaveToCache,
+            &cancelled,
+            &mut copy_buf,
+        );
+        assert!(matches!(res, Err(CacheError::Cancelled)));
+        assert!(fs::symlink_metadata(&dst_cancelled).is_err());
+
+        let reader = File::open(&small_src).unwrap();
+        let dst_c2 = dir.path().join("dst-c2.bin");
+        let writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst_c2)
+            .unwrap();
+        assert!(matches!(
+            copy_via_copy_file_range(&reader, &writer, small_data.len() as u64, &cancelled),
+            Err(CacheError::Cancelled)
+        ));
+        let mut reader_b = File::open(&small_src).unwrap();
+        let mut writer_b = writer;
+        assert!(matches!(
+            copy_via_buffered_io(&mut reader_b, &mut writer_b, &cancelled, &mut copy_buf),
+            Err(CacheError::Cancelled)
+        ));
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn copy_regular_file_roundtrip_preserves_bytes_modes_and_mtime(
+                size in prop_oneof![Just(0usize), 1usize..=256, 257usize..=8192],
+                seed in any::<u8>(),
+                mode in prop::sample::select(vec![0o444u32, 0o600, 0o644, 0o755]),
+                mtime_secs in 1_000_000_000u64..=1_750_000_000u64,
+            ) {
+                let dir = tempdir().unwrap();
+                let src = dir.path().join("src.bin");
+                let cached = dir.path().join("cached.bin");
+                let restored = dir.path().join("restored.bin");
+
+                let payload: Vec<u8> = (0..size)
+                    .map(|i| seed.wrapping_add(u8::try_from(i & 0xFF).unwrap()))
+                    .collect();
+                fs::write(&src, &payload).unwrap();
+                set_file_mtime(&src, mtime_secs);
+                fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
+
+                let cancel = AtomicBool::new(false);
+                let mut copy_buf = Vec::new();
+                let saved = copy_regular_file_nofollow(
+                    &src,
+                    &cached,
+                    mode,
+                    CopyMode::SaveToCache,
+                    &cancel,
+                    &mut copy_buf,
+                )
+                .unwrap();
+                prop_assert!(saved);
+
+                let cached_mode = fs::metadata(&cached).unwrap().permissions().mode() & 0o777;
+                prop_assert_eq!(cached_mode, mode | 0o400);
+                prop_assert_eq!(file_mtime_secs(&cached), mtime_secs);
+
+                let did_restore = copy_regular_file_nofollow(
+                    &cached,
+                    &restored,
+                    mode,
+                    CopyMode::RestoreToWorkdir,
+                    &cancel,
+                    &mut copy_buf,
+                )
+                .unwrap();
+                prop_assert!(did_restore);
+
+                prop_assert_eq!(fs::read(&restored).unwrap(), payload);
+                prop_assert_eq!(
+                    fs::metadata(&restored).unwrap().permissions().mode() & 0o777,
+                    mode
+                );
+                prop_assert_eq!(file_mtime_secs(&restored), mtime_secs);
             }
         }
     }

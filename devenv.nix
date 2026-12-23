@@ -29,11 +29,13 @@ in
     pkgs.cargo-deny
     pkgs.cargo-machete
     pkgs.cargo-fuzz
+    pkgs.curl
     pkgs.git
     pkgs.openssl
     pkgs.bubblewrap
     pkgs.jujutsu
     pkgs.just
+    pkgs.patchelf
     pkgs.skopeo
     rustup
   ];
@@ -43,5 +45,6 @@ in
     # Required for Kani on NixOS: overrides devenv's rust module default ("1") to avoid
     # rustup's ld-wrapper response-file failure.
     NIX_LD_USE_RESPONSE_FILE = lib.mkForce "0";
+    NIX_PATH = "nixpkgs=${inputs.nixpkgs}";
   };
 }

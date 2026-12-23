@@ -232,14 +232,17 @@
               pkgs.cargo-deny
               pkgs.cargo-machete
               pkgs.cargo-fuzz
+              pkgs.curl
               pkgs.git
               pkgs.openssl
               pkgs.bubblewrap
               pkgs.just
+              pkgs.patchelf
               rustup
             ];
             BERRIT_NIGHTLY_BIN = "${nightly}/bin";
             NIX_LD_USE_RESPONSE_FILE = "0";
+            NIX_PATH = "nixpkgs=${nixpkgs}";
           };
         }
       );

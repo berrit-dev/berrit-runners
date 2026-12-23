@@ -4,17 +4,22 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::os::unix::fs::symlink;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde_json::{Map, Value};
 
 const PINNED_INPUTS: [&str; 2] = ["nixpkgs", "rust-overlay"];
 const DEFAULT_PROPTEST_CASES: &str = "1000";
 const DEFAULT_FUZZ_SECONDS: u64 = 60;
 const KANI_VERSION: &str = "0.68.0";
+const DEFAULT_KANI_MAX_MEM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const FUZZ_CURVE25519_SERIAL_FLAG: &str = r#"--cfg curve25519_dalek_backend="serial""#;
 
 #[derive(Debug, Parser)]
@@ -26,7 +31,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Task {
-    /// Run all repository checks (pins, fmt, deny, machete, clippy, nextest, fuzz build when nightly is available).
+    /// Run all repository checks (pins, fmt, deny, machete, clippy, nextest, fuzz build & corpus replay when nightly is available).
     Check,
     /// Run workspace tests via cargo-nextest (respects `PROPTEST_CASES` and `NEXTEST_PROFILE`).
     Test(TestArgs),
@@ -47,7 +52,7 @@ struct TestArgs {
 
 #[derive(Debug, Args)]
 struct FuzzArgs {
-    /// Format-check and build fuzz targets without running them.
+    /// Format-check, build, and replay committed seed corpora for fuzz targets.
     #[arg(long, conflicts_with_all = ["merge", "seconds"])]
     check: bool,
     /// Minimize committed corpus with newly found corpus inputs.
@@ -335,28 +340,7 @@ fn run_fuzz(root: &Path, args: &FuzzArgs) -> Result<()> {
     let nightly_bin = nightly_bin_dir()?;
 
     if args.check {
-        run_cmd(
-            Command::new("cargo")
-                .args([
-                    "fmt",
-                    "--manifest-path",
-                    "fuzz/Cargo.toml",
-                    "--all",
-                    "--",
-                    "--check",
-                ])
-                .current_dir(root),
-            "cargo fmt (fuzz)",
-        )?;
-
-        let mut cmd = nightly_cargo_fuzz(&fuzz_dir, &nightly_bin)?;
-        cmd.args(["build", "--target-dir", "../target/fuzz"]);
-        if let Some(target) = &args.target {
-            let known = list_fuzz_targets(&fuzz_dir, &nightly_bin)?;
-            ensure_known_target(target, &known)?;
-            cmd.arg(target);
-        }
-        return run_cmd(&mut cmd, "cargo fuzz build");
+        return check_fuzz_targets(root, &fuzz_dir, &nightly_bin, args.target.as_deref());
     }
 
     let known = list_fuzz_targets(&fuzz_dir, &nightly_bin)?;
@@ -422,6 +406,60 @@ fn run_fuzz(root: &Path, args: &FuzzArgs) -> Result<()> {
             "fuzz targets failed ({}); inspect fuzz/artifacts",
             failed.join(", ")
         );
+    }
+
+    Ok(())
+}
+
+fn check_fuzz_targets(
+    root: &Path,
+    fuzz_dir: &Path,
+    nightly_bin: &Path,
+    requested_target: Option<&str>,
+) -> Result<()> {
+    run_cmd(
+        Command::new("cargo")
+            .args([
+                "fmt",
+                "--manifest-path",
+                "fuzz/Cargo.toml",
+                "--all",
+                "--",
+                "--check",
+            ])
+            .current_dir(root),
+        "cargo fmt (fuzz)",
+    )?;
+
+    let known = list_fuzz_targets(fuzz_dir, nightly_bin)?;
+    let targets = match requested_target {
+        Some(target) => {
+            ensure_known_target(target, &known)?;
+            vec![target.to_owned()]
+        }
+        None => known,
+    };
+    if targets.is_empty() {
+        bail!("no fuzz targets found under {}", fuzz_dir.display());
+    }
+
+    let mut build = nightly_cargo_fuzz(fuzz_dir, nightly_bin)?;
+    build.args(["build", "--target-dir", "../target/fuzz"]);
+    if let Some(target) = requested_target {
+        build.arg(target);
+    }
+    run_cmd(&mut build, "cargo fuzz build")?;
+
+    for target in &targets {
+        let committed = fuzz_dir.join("corpus").join(target);
+        ensure_corpus_non_empty(&committed)?;
+
+        let mut replay = nightly_cargo_fuzz(fuzz_dir, nightly_bin)?;
+        replay
+            .args(["run", "--target-dir", "../target/fuzz", target])
+            .arg(&committed)
+            .args(["--", "-runs=0", "-timeout=10", "-rss_limit_mb=2048"]);
+        run_cmd(&mut replay, &format!("cargo fuzz replay {target}"))?;
     }
 
     Ok(())
@@ -633,18 +671,349 @@ fn ensure_known_target(target: &str, known: &[String]) -> Result<()> {
     }
 }
 
-fn run_kani(root: &Path, args: &KaniArgs) -> Result<()> {
-    let kani_home = env::var_os("DEVENV_STATE")
-        .filter(|v| !v.is_empty())
-        .map_or_else(
-            || root.join("target/kani-home"),
-            |state| PathBuf::from(state).join("kani"),
+fn ensure_corpus_non_empty(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        bail!(
+            "committed fuzz corpus directory is missing or not a directory: {}",
+            dir.display()
         );
+    }
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("failed to read fuzz corpus directory {}", dir.display()))?
+    {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to enumerate fuzz corpus directory {}",
+                dir.display()
+            )
+        })?;
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let metadata = entry
+            .metadata()
+            .with_context(|| format!("failed to stat {}", entry.path().display()))?;
+        if metadata.len() > 0 {
+            return Ok(());
+        }
+    }
+    bail!(
+        "committed fuzz corpus directory contains no non-empty seed files: {}",
+        dir.display()
+    );
+}
+
+fn absolutize_from(base: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let mut cleaned = PathBuf::new();
+    for comp in joined.components() {
+        if comp != Component::CurDir {
+            cleaned.push(comp.as_os_str());
+        }
+    }
+    if cleaned.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        cleaned
+    }
+}
+
+fn resolve_kani_home(
+    root: &Path,
+    cwd: &Path,
+    berrit_kani_home: Option<&OsStr>,
+    devenv_state: Option<&OsStr>,
+) -> PathBuf {
+    if let Some(dir) = berrit_kani_home.filter(|v| !v.is_empty()) {
+        return absolutize_from(cwd, Path::new(dir));
+    }
+    if let Some(state) = devenv_state.filter(|v| !v.is_empty()) {
+        return absolutize_from(cwd, Path::new(state)).join("kani");
+    }
+    absolutize_from(cwd, &root.join("target/kani-home"))
+}
+
+fn parse_max_mem_bytes(raw: Option<&OsStr>) -> Result<Option<u64>> {
+    let Some(value) = raw.filter(|v| !v.is_empty()) else {
+        return Ok(Some(DEFAULT_KANI_MAX_MEM_BYTES));
+    };
+    let text = value
+        .to_str()
+        .context("BERRIT_KANI_MAX_MEM_BYTES must be valid UTF-8")?;
+    let bytes: u64 = text.parse().with_context(|| {
+        format!(
+            "invalid BERRIT_KANI_MAX_MEM_BYTES value `{text}` (expected unsigned integer bytes)"
+        )
+    })?;
+    if bytes == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(bytes))
+    }
+}
+
+fn clamp_rlimit(cur: Rlimit, requested_soft: u64) -> Rlimit {
+    let clamped_soft = match cur.maximum {
+        Some(hard) => requested_soft.min(hard),
+        None => requested_soft,
+    };
+    Rlimit {
+        current: Some(clamped_soft),
+        maximum: cur.maximum,
+    }
+}
+
+fn apply_as_rlimit(requested_soft: u64) -> Result<()> {
+    let current = getrlimit(Resource::As);
+    let target = clamp_rlimit(current, requested_soft);
+    setrlimit(Resource::As, target)
+        .with_context(|| format!("failed to set RLIMIT_AS to {target:?}"))?;
+    Ok(())
+}
+
+/// Normalizes `<install_marker>/toolchain` to a relative symlink pointing into
+/// `<kani_home>/rustup/toolchains/<dir>` so cached Kani installations remain
+/// relocatable and satisfy `berrit-runner`'s relative-symlink cache containment checks.
+///
+/// Repairs missing or broken `toolchain` symlinks when `<kani_home>/rustup/toolchains/`
+/// contains a matching toolchain directory; removes unrepairable dangling symlinks so
+/// `cargo kani setup` never fails with `EEXIST`; leaves non-symlink paths and valid
+/// external symlinks untouched.
+fn ensure_relative_kani_toolchain_symlink(kani_home: &Path, install_marker: &Path) -> Result<()> {
+    if !install_marker.is_dir() {
+        return Ok(());
+    }
+    let Ok(marker_rel) = install_marker.strip_prefix(kani_home) else {
+        return Ok(());
+    };
+    let depth = marker_rel.components().count();
+    if depth == 0 {
+        return Ok(());
+    }
+
+    let toolchains_dir = kani_home.join("rustup").join("toolchains");
+    let link_path = install_marker.join("toolchain");
+
+    let (is_existing_symlink, target_dir_name) = match fs::symlink_metadata(&link_path) {
+        Ok(meta) if !meta.file_type().is_symlink() => return Ok(()),
+        Ok(_) => {
+            let current_target = fs::read_link(&link_path)
+                .with_context(|| format!("failed to read symlink {}", link_path.display()))?;
+            if current_target.is_relative() && link_path.is_dir() {
+                return Ok(());
+            }
+            let extracted =
+                extract_toolchain_dir_name(&current_target, &toolchains_dir).filter(|dir_name| {
+                    if link_path.is_dir() {
+                        true
+                    } else {
+                        read_authoritative_toolchain_version(install_marker)
+                            .is_none_or(|expected| dir_name == OsStr::new(&expected))
+                    }
+                });
+            let dir_name = if let Some(dir_name) = extracted {
+                Some(dir_name)
+            } else if link_path.is_dir() {
+                return Ok(());
+            } else {
+                find_toolchain_dir_name(install_marker, &toolchains_dir)?
+            };
+            (true, dir_name)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (
+            false,
+            find_toolchain_dir_name(install_marker, &toolchains_dir)?,
+        ),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", link_path.display()));
+        }
+    };
+
+    let Some(dir_name) = target_dir_name else {
+        if is_existing_symlink && !link_path.exists() {
+            fs::remove_file(&link_path).with_context(|| {
+                format!("failed to remove dangling symlink {}", link_path.display())
+            })?;
+        }
+        return Ok(());
+    };
+
+    let mut rel_target = PathBuf::new();
+    for _ in 0..depth {
+        rel_target.push("..");
+    }
+    rel_target.push("rustup");
+    rel_target.push("toolchains");
+    rel_target.push(&dir_name);
+
+    replace_symlink_atomically(&rel_target, &link_path)
+}
+
+fn single_normal_component(path: &Path) -> Option<&OsStr> {
+    let mut comps = path.components();
+    let Component::Normal(seg) = comps.next()? else {
+        return None;
+    };
+    if comps.next().is_some() {
+        return None;
+    }
+    Some(seg)
+}
+
+fn extract_toolchain_dir_name(target: &Path, toolchains_dir: &Path) -> Option<OsString> {
+    if !target.is_absolute() {
+        return None;
+    }
+    if let Ok(rel) = target.strip_prefix(toolchains_dir)
+        && let Some(seg) = single_normal_component(rel)
+        && toolchains_dir.join(seg).is_dir()
+    {
+        return Some(seg.to_os_string());
+    }
+    if let Ok(canon_toolchains) = fs::canonicalize(toolchains_dir) {
+        if let Ok(rel) = target.strip_prefix(&canon_toolchains)
+            && let Some(seg) = single_normal_component(rel)
+            && toolchains_dir.join(seg).is_dir()
+        {
+            return Some(seg.to_os_string());
+        }
+        if let Ok(canon_target) = fs::canonicalize(target)
+            && let Ok(rel) = canon_target.strip_prefix(&canon_toolchains)
+            && let Some(seg) = single_normal_component(rel)
+            && toolchains_dir.join(seg).is_dir()
+        {
+            return Some(seg.to_os_string());
+        }
+    }
+    // Handle relocated absolute symlinks of the form `<old_kani_home>/rustup/toolchains/<dir>`.
+    let comps: Vec<&OsStr> = target
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+    if comps.len() >= 3
+        && comps[comps.len() - 3] == OsStr::new("rustup")
+        && comps[comps.len() - 2] == OsStr::new("toolchains")
+    {
+        let candidate = comps[comps.len() - 1];
+        if toolchains_dir.join(candidate).is_dir() {
+            return Some(candidate.to_os_string());
+        }
+    }
+    None
+}
+
+fn read_authoritative_toolchain_version(install_marker: &Path) -> Option<String> {
+    let raw = fs::read_to_string(install_marker.join("rust-toolchain-version")).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn find_toolchain_dir_name(
+    install_marker: &Path,
+    toolchains_dir: &Path,
+) -> Result<Option<OsString>> {
+    if !toolchains_dir.is_dir() {
+        return Ok(None);
+    }
+
+    if let Some(expected) = read_authoritative_toolchain_version(install_marker) {
+        if let Some(seg) = single_normal_component(Path::new(&expected))
+            && toolchains_dir.join(seg).is_dir()
+        {
+            return Ok(Some(seg.to_os_string()));
+        }
+        return Ok(None);
+    }
+
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(toolchains_dir)
+        .with_context(|| format!("failed to read {}", toolchains_dir.display()))?
+    {
+        let entry =
+            entry.with_context(|| format!("failed to enumerate {}", toolchains_dir.display()))?;
+        if entry.path().is_dir() {
+            dirs.push(entry.file_name());
+        }
+    }
+    dirs.sort();
+
+    let mut nightly: Vec<OsString> = dirs
+        .iter()
+        .filter(|name| name.to_str().is_some_and(|s| s.starts_with("nightly-")))
+        .cloned()
+        .collect();
+    if nightly.len() == 1 {
+        return Ok(nightly.pop());
+    }
+    if dirs.len() == 1 {
+        return Ok(dirs.pop());
+    }
+    Ok(None)
+}
+
+fn replace_symlink_atomically(target: &Path, link_path: &Path) -> Result<()> {
+    static SYMLINK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = link_path
+        .parent()
+        .with_context(|| format!("symlink has no parent directory: {}", link_path.display()))?;
+    let seq = SYMLINK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_link = parent.join(format!(".toolchain.tmp-{}-{seq}", std::process::id()));
+    let _ = fs::remove_file(&tmp_link);
+
+    symlink(target, &tmp_link).with_context(|| {
+        format!(
+            "failed to create symlink {} -> {}",
+            tmp_link.display(),
+            target.display()
+        )
+    })?;
+    if let Err(err) = fs::rename(&tmp_link, link_path) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to atomically replace symlink {} with {}",
+                link_path.display(),
+                target.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+fn run_kani(root: &Path, args: &KaniArgs) -> Result<()> {
+    let max_mem_bytes = parse_max_mem_bytes(env::var_os("BERRIT_KANI_MAX_MEM_BYTES").as_deref())?;
+    let cwd = env::current_dir().context("failed to determine current working directory")?;
+    let kani_home = resolve_kani_home(
+        root,
+        &cwd,
+        env::var_os("BERRIT_KANI_HOME").as_deref(),
+        env::var_os("DEVENV_STATE").as_deref(),
+    );
     let rustup_home = kani_home.join("rustup");
     let kani_bin = kani_home.join("bin");
     let path = prepend_to_path(&kani_bin)?;
 
     let install_marker = kani_home.join(format!("kani-{KANI_VERSION}"));
+    ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker)?;
+
     if !is_kani_installed(&kani_bin, &install_marker) {
         fs::create_dir_all(&kani_home)
             .with_context(|| format!("failed to create {}", kani_home.display()))?;
@@ -670,6 +1039,12 @@ fn run_kani(root: &Path, args: &KaniArgs) -> Result<()> {
         let mut setup = kani_cargo_command(root, &kani_home, &rustup_home, &path);
         setup.args(["kani", "setup"]);
         run_cmd(&mut setup, "cargo kani setup")?;
+
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker)?;
+    }
+
+    if let Some(limit_bytes) = max_mem_bytes {
+        apply_as_rlimit(limit_bytes)?;
     }
 
     let mut cmd = kani_cargo_command(root, &kani_home, &rustup_home, &path);
@@ -933,5 +1308,338 @@ mod tests {
         assert!(!is_kani_installed(&kani_bin, &install_marker));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_kani_home_follows_precedence_and_ignores_empty() {
+        let root = Path::new("/work/repo");
+        let cwd = Path::new("/work/repo/crates/xtask");
+        assert_eq!(
+            resolve_kani_home(
+                root,
+                cwd,
+                Some(OsStr::new("/custom/kani")),
+                Some(OsStr::new("/state")),
+            ),
+            PathBuf::from("/custom/kani")
+        );
+        assert_eq!(
+            resolve_kani_home(root, cwd, Some(OsStr::new("")), Some(OsStr::new("/state"))),
+            PathBuf::from("/state/kani")
+        );
+        assert_eq!(
+            resolve_kani_home(root, cwd, None, Some(OsStr::new("/state"))),
+            PathBuf::from("/state/kani")
+        );
+        assert_eq!(
+            resolve_kani_home(root, cwd, Some(OsStr::new("")), Some(OsStr::new(""))),
+            PathBuf::from("/work/repo/target/kani-home")
+        );
+        assert_eq!(
+            resolve_kani_home(root, cwd, None, None),
+            PathBuf::from("/work/repo/target/kani-home")
+        );
+    }
+
+    #[test]
+    fn resolve_kani_home_absolutizes_relative_overrides() {
+        let root = Path::new("/work/repo");
+        let subdir = Path::new("/work/repo/crates/xtask");
+
+        assert_eq!(
+            resolve_kani_home(root, root, Some(OsStr::new(".kani-cache")), None),
+            PathBuf::from("/work/repo/.kani-cache")
+        );
+        assert_eq!(
+            resolve_kani_home(root, subdir, Some(OsStr::new("./.kani-cache")), None),
+            PathBuf::from("/work/repo/crates/xtask/.kani-cache")
+        );
+        assert_eq!(
+            resolve_kani_home(root, root, None, Some(OsStr::new(".devenv/state"))),
+            PathBuf::from("/work/repo/.devenv/state/kani")
+        );
+        assert_eq!(
+            resolve_kani_home(root, subdir, None, Some(OsStr::new("./state"))),
+            PathBuf::from("/work/repo/crates/xtask/state/kani")
+        );
+    }
+
+    #[test]
+    fn ensure_relative_kani_toolchain_symlink_normalizes_repairs_and_preserves() {
+        let base = env::temp_dir().join(format!("xtask-kani-symlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let kani_home = base.join("kani-cache");
+        let kani_bin = kani_home.join("bin");
+        let install_marker = kani_home.join(format!("kani-{KANI_VERSION}"));
+        let tc_name = "nightly-2026-08-21-x86_64-unknown-linux-gnu";
+        let tc_dir = kani_home.join("rustup/toolchains").join(tc_name);
+        let expected_rel = PathBuf::from(format!("../rustup/toolchains/{tc_name}"));
+
+        // Missing install_marker is a no-op.
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+
+        fs::create_dir_all(&kani_bin).unwrap();
+        fs::create_dir_all(&install_marker).unwrap();
+        fs::create_dir_all(&tc_dir).unwrap();
+        fs::write(kani_bin.join("cargo-kani"), b"stub").unwrap();
+
+        // 1. Absolute symlink inside kani_home/rustup/toolchains is converted to relative.
+        let link = install_marker.join("toolchain");
+        symlink(&tc_dir, &link).unwrap();
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), expected_rel);
+        assert!(is_kani_installed(&kani_bin, &install_marker));
+
+        // 2. Existing valid relative symlink is preserved intact.
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), expected_rel);
+        assert!(is_kani_installed(&kani_bin, &install_marker));
+
+        // 3. Missing symlink is repaired from rustup/toolchains/.
+        fs::remove_file(&link).unwrap();
+        assert!(!is_kani_installed(&kani_bin, &install_marker));
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), expected_rel);
+        assert!(is_kani_installed(&kani_bin, &install_marker));
+
+        // 4. Relocated / broken absolute symlink is repaired to relative target.
+        fs::remove_file(&link).unwrap();
+        symlink(
+            format!("/old-workspace/.kani-cache/rustup/toolchains/{tc_name}"),
+            &link,
+        )
+        .unwrap();
+        assert!(!is_kani_installed(&kani_bin, &install_marker));
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), expected_rel);
+        assert!(is_kani_installed(&kani_bin, &install_marker));
+
+        // 5. With multiple toolchains, rust-toolchain-version disambiguates repair.
+        let other_tc =
+            kani_home.join("rustup/toolchains/nightly-2026-01-01-x86_64-unknown-linux-gnu");
+        fs::create_dir_all(&other_tc).unwrap();
+        fs::write(
+            install_marker.join("rust-toolchain-version"),
+            format!("{tc_name}\n"),
+        )
+        .unwrap();
+        fs::remove_file(&link).unwrap();
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), expected_rel);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ensure_relative_kani_toolchain_symlink_removes_unrepairable_dangling_symlink() {
+        let base = env::temp_dir().join(format!(
+            "xtask-kani-dangling-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let kani_home = base.join("kani-cache");
+        let install_marker = kani_home.join(format!("kani-{KANI_VERSION}"));
+        let link = install_marker.join("toolchain");
+        fs::create_dir_all(&install_marker).unwrap();
+
+        // Missing rustup/toolchains/ with dangling relative symlink removes link so setup won't EEXIST.
+        symlink("../rustup/toolchains/nightly-missing", &link).unwrap();
+        assert!(fs::symlink_metadata(&link).is_ok());
+        assert!(!link.exists());
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Empty rustup/toolchains/ with dangling absolute symlink removes link as well.
+        fs::create_dir_all(kani_home.join("rustup/toolchains")).unwrap();
+        symlink(
+            "/old-workspace/.kani-cache/rustup/toolchains/missing",
+            &link,
+        )
+        .unwrap();
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Valid external symlink pointing to an existing directory is preserved untouched.
+        let external = base.join("external-toolchain");
+        fs::create_dir_all(&external).unwrap();
+        symlink(&external, &link).unwrap();
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), external);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn find_toolchain_dir_name_treats_rust_toolchain_version_as_authoritative() {
+        let base = env::temp_dir().join(format!(
+            "xtask-kani-authoritative-version-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let kani_home = base.join("kani-cache");
+        let install_marker = kani_home.join(format!("kani-{KANI_VERSION}"));
+        let toolchains_dir = kani_home.join("rustup/toolchains");
+        let existing_tc = "nightly-2026-08-21-x86_64-unknown-linux-gnu";
+        let link = install_marker.join("toolchain");
+
+        fs::create_dir_all(&install_marker).unwrap();
+        fs::create_dir_all(toolchains_dir.join(existing_tc)).unwrap();
+        fs::write(
+            install_marker.join("rust-toolchain-version"),
+            "nightly-2026-09-01\n",
+        )
+        .unwrap();
+
+        // Authoritative rust-toolchain-version must not fall back to unrelated nightly-* dirs.
+        assert_eq!(
+            find_toolchain_dir_name(&install_marker, &toolchains_dir).unwrap(),
+            None
+        );
+
+        // With no symlink present, ensure_relative_kani_toolchain_symlink leaves it absent.
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // With a dangling symlink pointing to a missing target, it is cleanly removed.
+        symlink("../rustup/toolchains/nightly-2026-09-01", &link).unwrap();
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // With a broken relocated symlink pointing to the unrelated toolchain, it is also removed
+        // rather than repointed against the authoritative rust-toolchain-version.
+        symlink(
+            format!("/old-workspace/.kani-cache/rustup/toolchains/{existing_tc}"),
+            &link,
+        )
+        .unwrap();
+        ensure_relative_kani_toolchain_symlink(&kani_home, &install_marker).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ensure_corpus_non_empty_validates_directory_contents() {
+        let base = env::temp_dir().join(format!("xtask-corpus-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Missing directory is rejected.
+        assert!(ensure_corpus_non_empty(&base.join("missing")).is_err());
+
+        // Empty directory is rejected.
+        let corpus = base.join("target");
+        fs::create_dir_all(&corpus).unwrap();
+        assert!(ensure_corpus_non_empty(&corpus).is_err());
+
+        // Directory containing only subdirectories is rejected.
+        fs::create_dir_all(corpus.join("nested")).unwrap();
+        assert!(ensure_corpus_non_empty(&corpus).is_err());
+
+        // Dot-prefixed files (empty or non-empty) are ignored and rejected.
+        fs::write(corpus.join(".gitkeep"), b"").unwrap();
+        assert!(ensure_corpus_non_empty(&corpus).is_err());
+        fs::write(corpus.join(".gitkeep"), b"keep").unwrap();
+        fs::write(corpus.join(".DS_Store"), b"mac").unwrap();
+        assert!(ensure_corpus_non_empty(&corpus).is_err());
+
+        // Zero-byte regular files are ignored by libFuzzer and rejected.
+        fs::write(corpus.join("empty-seed"), b"").unwrap();
+        assert!(ensure_corpus_non_empty(&corpus).is_err());
+
+        // Directory with at least one >=1-byte non-dotfile seed is accepted.
+        fs::write(corpus.join("seed-1"), b"x").unwrap();
+        assert!(ensure_corpus_non_empty(&corpus).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_max_mem_bytes_handles_default_zero_custom_and_invalid() {
+        assert_eq!(
+            parse_max_mem_bytes(None).unwrap(),
+            Some(DEFAULT_KANI_MAX_MEM_BYTES)
+        );
+        assert_eq!(
+            parse_max_mem_bytes(Some(OsStr::new(""))).unwrap(),
+            Some(DEFAULT_KANI_MAX_MEM_BYTES)
+        );
+        assert_eq!(parse_max_mem_bytes(Some(OsStr::new("0"))).unwrap(), None);
+        assert_eq!(
+            parse_max_mem_bytes(Some(OsStr::new("4294967296"))).unwrap(),
+            Some(4_294_967_296)
+        );
+        assert!(parse_max_mem_bytes(Some(OsStr::new("-1"))).is_err());
+        assert!(parse_max_mem_bytes(Some(OsStr::new("8G"))).is_err());
+        assert!(parse_max_mem_bytes(Some(OsStr::new("not-a-number"))).is_err());
+    }
+
+    #[test]
+    fn clamp_rlimit_never_exceeds_hard_limit() {
+        let eight_gib = DEFAULT_KANI_MAX_MEM_BYTES;
+        let four_gib = 4 * 1024 * 1024 * 1024;
+        let sixteen_gib = 16 * 1024 * 1024 * 1024;
+
+        // Unlimited hard limit applies requested soft limit and preserves unlimited hard limit.
+        assert_eq!(
+            clamp_rlimit(
+                Rlimit {
+                    current: None,
+                    maximum: None,
+                },
+                eight_gib,
+            ),
+            Rlimit {
+                current: Some(eight_gib),
+                maximum: None,
+            }
+        );
+
+        // Higher hard limit applies requested soft limit and preserves hard limit.
+        assert_eq!(
+            clamp_rlimit(
+                Rlimit {
+                    current: Some(sixteen_gib),
+                    maximum: Some(sixteen_gib),
+                },
+                eight_gib,
+            ),
+            Rlimit {
+                current: Some(eight_gib),
+                maximum: Some(sixteen_gib),
+            }
+        );
+
+        // Stricter hard limit clamps soft limit down so setrlimit never fails.
+        assert_eq!(
+            clamp_rlimit(
+                Rlimit {
+                    current: Some(four_gib),
+                    maximum: Some(four_gib),
+                },
+                eight_gib,
+            ),
+            Rlimit {
+                current: Some(four_gib),
+                maximum: Some(four_gib),
+            }
+        );
     }
 }

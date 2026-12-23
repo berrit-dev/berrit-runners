@@ -1,0 +1,10 @@
+[[service]]
+name = "berrit-runner"
+
+[[environment]]
+name = "GitHub Releases"
+
+[[rule]]
+environment = "GitHub Releases"
+owners = ["@chetan"]
+count = 1

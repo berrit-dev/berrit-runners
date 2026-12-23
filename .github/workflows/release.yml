@@ -1,0 +1,513 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: The service released
+        required: false
+        type: string
+      environment:
+        description: The environment it is released to
+        required: false
+        type: string
+      commit:
+        description: The commit released
+        required: false
+        type: string
+      previous:
+        description: The commit the service was at there, if any
+        required: false
+        type: string
+      failed:
+        description: The commit whose landing failed
+        required: false
+        type: string
+
+concurrency:
+  group: release-${{ inputs.service || 'berrit-runner' }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      oci_version: ${{ steps.resolve.outputs.oci_version }}
+      previous: ${{ steps.resolve.outputs.previous }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Validate inputs and compute CalVer tag
+        id: resolve
+        env:
+          INPUT_SERVICE: ${{ inputs.service }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_PREVIOUS: ${{ inputs.previous }}
+          INPUT_FAILED: ${{ inputs.failed }}
+          DEFAULT_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$INPUT_FAILED" ]; then
+            echo "::error::release.yml does not support revert dispatches (unexpected non-empty 'failed' input)" >&2
+            exit 1
+          fi
+
+          SERVICE="${INPUT_SERVICE:-berrit-runner}"
+          if [ "$SERVICE" != "berrit-runner" ]; then
+            echo "::error::Unsupported service '${SERVICE}' (expected 'berrit-runner')" >&2
+            exit 1
+          fi
+
+          ENVIRONMENT="${INPUT_ENVIRONMENT:-GitHub Releases}"
+          if [ "$ENVIRONMENT" != "GitHub Releases" ]; then
+            echo "::error::Unsupported environment '${ENVIRONMENT}' (expected 'GitHub Releases')" >&2
+            exit 1
+          fi
+
+          COMMIT="${INPUT_COMMIT:-$DEFAULT_COMMIT}"
+          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid commit SHA '${COMMIT}' (expected 40 lowercase hex characters)" >&2
+            exit 1
+          fi
+          if ! git cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
+            echo "::error::Commit '${COMMIT}' does not exist in repository history" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+            echo "::error::Commit '${COMMIT}' is not an ancestor of origin/main; only landed commits on main may be released" >&2
+            exit 1
+          fi
+
+          PREVIOUS="$INPUT_PREVIOUS"
+          if [ -n "$PREVIOUS" ]; then
+            if [[ ! "$PREVIOUS" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Invalid previous commit SHA '${PREVIOUS}' (expected 40 lowercase hex characters)" >&2
+              exit 1
+            fi
+          fi
+
+          BASE="v$(date -u +%Y.%m.%d)"
+          EXISTING_TAG=""
+          if [ -z "$PREVIOUS" ] || [ "$PREVIOUS" = "$COMMIT" ]; then
+            while IFS= read -r tag; do
+              if [ "$tag" = "$BASE" ] || { [[ "$tag" == "${BASE}."* ]] && [[ "${tag#"${BASE}."}" =~ ^[1-9][0-9]*$ ]]; }; then
+                EXISTING_TAG="$tag"
+              fi
+            done < <(git tag --points-at "$COMMIT" --list "${BASE}" "${BASE}.*" | LC_ALL=C sort -V)
+          fi
+
+          if [ -n "$EXISTING_TAG" ]; then
+            RELEASE_TAG="$EXISTING_TAG"
+          elif ! git rev-parse -q --verify "refs/tags/${BASE}" >/dev/null; then
+            RELEASE_TAG="$BASE"
+          else
+            N=1
+            while git rev-parse -q --verify "refs/tags/${BASE}.${N}" >/dev/null; do
+              N=$((N + 1))
+            done
+            RELEASE_TAG="${BASE}.${N}"
+          fi
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ ]]; then
+            echo "::error::Computed invalid CalVer tag '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
+
+          OCI_VERSION="${RELEASE_TAG#v}"
+          SHORT_SHA="${COMMIT:0:12}"
+
+          echo "service=${SERVICE}"
+          echo "environment=${ENVIRONMENT}"
+          echo "commit=${COMMIT}"
+          echo "short_sha=${SHORT_SHA}"
+          echo "release_tag=${RELEASE_TAG}"
+          echo "oci_version=${OCI_VERSION}"
+          echo "previous=${PREVIOUS}"
+
+          {
+            printf 'commit=%s\n' "$COMMIT"
+            printf 'short_sha=%s\n' "$SHORT_SHA"
+            printf 'release_tag=%s\n' "$RELEASE_TAG"
+            printf 'oci_version=%s\n' "$OCI_VERSION"
+            printf 'previous=%s\n' "$PREVIOUS"
+          } >> "$GITHUB_OUTPUT"
+
+  build-arch:
+    name: Build (${{ matrix.system }})
+    needs: [prepare]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            system: x86_64-linux
+            oci_arch: amd64
+          - runner: ubuntu-24.04-arm
+            system: aarch64-linux
+            oci_arch: arm64
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+        with:
+          enable_kvm: false
+          github_access_token: ${{ github.token }}
+
+      - name: Build binary and deterministic tarball
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+
+          nix build .#berrit-runner-static --out-link result-bin --print-build-logs
+
+          PHDRS="$(readelf -lW result-bin/bin/berrit-runner)"
+          if printf '%s\n' "$PHDRS" | awk '/^[[:space:]]*INTERP[[:space:]]/ { found = 1 } END { exit(found ? 0 : 1) }'; then
+            echo "::error::berrit-runner-static unexpectedly has a PT_INTERP dynamic linker segment" >&2
+            printf '%s\n' "$PHDRS" >&2
+            exit 1
+          fi
+          DYN="$(readelf -dW result-bin/bin/berrit-runner)"
+          if printf '%s\n' "$DYN" | awk '/\(NEEDED\)/ { found = 1 } END { exit(found ? 0 : 1) }'; then
+            echo "::error::berrit-runner-static unexpectedly has DT_NEEDED shared library dependencies" >&2
+            printf '%s\n' "$DYN" >&2
+            exit 1
+          fi
+
+          ./result-bin/bin/berrit-runner version
+
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+
+          install -m 0755 result-bin/bin/berrit-runner "${STAGE_DIR}/berrit-runner"
+          install -m 0644 LICENSE "${STAGE_DIR}/LICENSE"
+
+          TARBALL="berrit-runner-${SYSTEM}.tar.gz"
+          tar \
+            --sort=name \
+            --owner=0 \
+            --group=0 \
+            --numeric-owner \
+            --mtime="@${SOURCE_DATE_EPOCH}" \
+            -C "$STAGE_DIR" \
+            -cf - berrit-runner LICENSE \
+            | gzip -n > "$TARBALL"
+
+          ls -lh "$TARBALL"
+          sha256sum "$TARBALL"
+
+      - name: Upload binary tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: tarball-${{ matrix.system }}
+          path: berrit-runner-${{ matrix.system }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build and push single-arch OCI images to GHCR
+        env:
+          OCI_ARCH: ${{ matrix.oci_arch }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REGISTRY_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          OWNER_LOWER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REPO="ghcr.io/${OWNER_LOWER}/berrit-runner"
+
+          nix build .#oci-image --out-link result-oci --print-build-logs
+          nix build .#oci-image-minimal --out-link result-oci-minimal --print-build-logs
+          nix build --inputs-from . nixpkgs#skopeo --out-link result-skopeo
+          SKOPEO="./result-skopeo/bin/skopeo"
+
+          AUTH_DIR="$(mktemp -d)"
+          chmod 0700 "$AUTH_DIR"
+          trap 'rm -rf "$AUTH_DIR"' EXIT
+          AUTH_FILE="${AUTH_DIR}/auth.json"
+
+          printf '%s' "$GHCR_TOKEN" | "$SKOPEO" login ghcr.io \
+            --authfile "$AUTH_FILE" \
+            -u "$REGISTRY_USER" \
+            --password-stdin
+
+          ./result-oci | "$SKOPEO" --insecure-policy copy \
+            --authfile "$AUTH_FILE" \
+            --format oci \
+            --retry-times 3 \
+            --digestfile "full-${OCI_ARCH}.digest" \
+            docker-archive:/dev/stdin \
+            "docker://${IMAGE_REPO}:sha-${SHORT_SHA}-${OCI_ARCH}"
+
+          ./result-oci-minimal | "$SKOPEO" --insecure-policy copy \
+            --authfile "$AUTH_FILE" \
+            --format oci \
+            --retry-times 3 \
+            --digestfile "minimal-${OCI_ARCH}.digest" \
+            docker-archive:/dev/stdin \
+            "docker://${IMAGE_REPO}:sha-${SHORT_SHA}-minimal-${OCI_ARCH}"
+
+          for digest_file in "full-${OCI_ARCH}.digest" "minimal-${OCI_ARCH}.digest"; do
+            digest="$(tr -d '[:space:]' < "$digest_file")"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid OCI digest in ${digest_file}: ${digest}" >&2
+              exit 1
+            fi
+            printf '%s\n' "$digest" > "$digest_file"
+            echo "${digest_file}: ${digest}"
+          done
+
+      - name: Upload OCI image digests
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.oci_arch }}
+          path: |
+            full-${{ matrix.oci_arch }}.digest
+            minimal-${{ matrix.oci_arch }}.digest
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish multi-arch OCI index and GitHub Release
+    needs: [prepare, build-arch]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish multi-arch OCI manifest indexes
+        id: oci
+        env:
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          OCI_VERSION: ${{ needs.prepare.outputs.oci_version }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          REGISTRY_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          read_digest() {
+            local file="$1"
+            local val
+            if [ ! -f "$file" ]; then
+              echo "::error::Missing digest artifact: ${file}" >&2
+              exit 1
+            fi
+            val="$(tr -d '[:space:]' < "$file")"
+            if [[ ! "$val" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid OCI digest in ${file}: ${val}" >&2
+              exit 1
+            fi
+            printf '%s' "$val"
+          }
+
+          FULL_AMD64="$(read_digest dist/full-amd64.digest)"
+          FULL_ARM64="$(read_digest dist/full-arm64.digest)"
+          MINIMAL_AMD64="$(read_digest dist/minimal-amd64.digest)"
+          MINIMAL_ARM64="$(read_digest dist/minimal-arm64.digest)"
+
+          OWNER_LOWER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REPO="ghcr.io/${OWNER_LOWER}/berrit-runner"
+
+          DOCKER_CONFIG="$(mktemp -d)"
+          chmod 0700 "$DOCKER_CONFIG"
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+
+          docker buildx imagetools create \
+            --tag "${IMAGE_REPO}:latest" \
+            --tag "${IMAGE_REPO}:${OCI_VERSION}" \
+            --tag "${IMAGE_REPO}:sha-${SHORT_SHA}" \
+            --annotation "index:org.opencontainers.image.title=berrit-runner" \
+            --annotation "index:org.opencontainers.image.description=Self-hosted runner for Berrit" \
+            --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${REPO_FULL_NAME}" \
+            --annotation "index:org.opencontainers.image.url=https://app.berrit.dev/r/berrit-dev/berrit-runners" \
+            --annotation "index:org.opencontainers.image.version=${OCI_VERSION}" \
+            --annotation "index:org.opencontainers.image.revision=${COMMIT}" \
+            "${IMAGE_REPO}@${FULL_AMD64}" \
+            "${IMAGE_REPO}@${FULL_ARM64}"
+
+          docker buildx imagetools create \
+            --tag "${IMAGE_REPO}:minimal" \
+            --tag "${IMAGE_REPO}:${OCI_VERSION}-minimal" \
+            --tag "${IMAGE_REPO}:sha-${SHORT_SHA}-minimal" \
+            --annotation "index:org.opencontainers.image.title=berrit-runner" \
+            --annotation "index:org.opencontainers.image.description=Self-hosted runner for Berrit (minimal, non-Nix)" \
+            --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${REPO_FULL_NAME}" \
+            --annotation "index:org.opencontainers.image.url=https://app.berrit.dev/r/berrit-dev/berrit-runners" \
+            --annotation "index:org.opencontainers.image.version=${OCI_VERSION}-minimal" \
+            --annotation "index:org.opencontainers.image.revision=${COMMIT}" \
+            "${IMAGE_REPO}@${MINIMAL_AMD64}" \
+            "${IMAGE_REPO}@${MINIMAL_ARM64}"
+
+          FULL_INDEX_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_REPO}:${OCI_VERSION}")"
+          MINIMAL_INDEX_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_REPO}:${OCI_VERSION}-minimal")"
+
+          for pair in "full:${FULL_INDEX_DIGEST}" "minimal:${MINIMAL_INDEX_DIGEST}"; do
+            label="${pair%%:*}"
+            digest="${pair#*:}"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid published ${label} index digest: ${digest}" >&2
+              exit 1
+            fi
+          done
+
+          echo "Full multi-arch index:"
+          docker buildx imagetools inspect "${IMAGE_REPO}:${OCI_VERSION}"
+          echo "Minimal multi-arch index:"
+          docker buildx imagetools inspect "${IMAGE_REPO}:${OCI_VERSION}-minimal"
+
+          {
+            printf 'image_repo=%s\n' "$IMAGE_REPO"
+            printf 'full_digest=%s\n' "$FULL_INDEX_DIGEST"
+            printf 'minimal_digest=%s\n' "$MINIMAL_INDEX_DIGEST"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate checksums, release notes, and publish GitHub Release
+        env:
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          OCI_VERSION: ${{ needs.prepare.outputs.oci_version }}
+          PREVIOUS: ${{ needs.prepare.outputs.previous }}
+          IMAGE_REPO: ${{ steps.oci.outputs.image_repo }}
+          FULL_DIGEST: ${{ steps.oci.outputs.full_digest }}
+          MINIMAL_DIGEST: ${{ steps.oci.outputs.minimal_digest }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          for artifact in \
+            dist/berrit-runner-x86_64-linux.tar.gz \
+            dist/berrit-runner-aarch64-linux.tar.gz; do
+            if [ ! -f "$artifact" ]; then
+              echo "::error::Missing binary tarball artifact: ${artifact}" >&2
+              exit 1
+            fi
+          done
+
+          (
+            cd dist
+            sha256sum \
+              berrit-runner-x86_64-linux.tar.gz \
+              berrit-runner-aarch64-linux.tar.gz \
+              > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+          {
+            printf "## Container Images (\`linux/amd64\`, \`linux/arm64\`)\n\n"
+            printf '### Full (Nix-capable)\n\n'
+            printf "\`\`\`bash\n"
+            printf 'docker pull %s:%s\n' "$IMAGE_REPO" "$OCI_VERSION"
+            printf 'docker pull %s:latest\n' "$IMAGE_REPO"
+            printf "\`\`\`\n\n"
+            printf -- "- Tags: \`%s\`, \`latest\`, \`sha-%s\`\n" "$OCI_VERSION" "$SHORT_SHA"
+            printf -- "- Digest: \`%s@%s\`\n\n" "$IMAGE_REPO" "$FULL_DIGEST"
+
+            printf '### Minimal (non-Nix)\n\n'
+            printf "\`\`\`bash\n"
+            printf 'docker pull %s:%s-minimal\n' "$IMAGE_REPO" "$OCI_VERSION"
+            printf 'docker pull %s:minimal\n' "$IMAGE_REPO"
+            printf "\`\`\`\n\n"
+            printf -- "- Tags: \`%s-minimal\`, \`minimal\`, \`sha-%s-minimal\`\n" "$OCI_VERSION" "$SHORT_SHA"
+            printf -- "- Digest: \`%s@%s\`\n\n" "$IMAGE_REPO" "$MINIMAL_DIGEST"
+
+            printf '## Binary Archives\n\n'
+            printf -- "- \`berrit-runner-x86_64-linux.tar.gz\`\n"
+            printf -- "- \`berrit-runner-aarch64-linux.tar.gz\`\n"
+            printf -- "- \`SHA256SUMS.txt\`\n\n"
+
+            printf '## Changes\n\n'
+            if [ -n "$PREVIOUS" ] && [ "$PREVIOUS" = "$COMMIT" ]; then
+              printf "Re-release of \`%s\`.\n" "$SHORT_SHA"
+            elif [ -n "$PREVIOUS" ] && git cat-file -e "${PREVIOUS}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$PREVIOUS" "$COMMIT"; then
+              printf "Changes since \`%s\`:\n\n" "${PREVIOUS:0:12}"
+              git log --format="- \`%h\` %s" "${PREVIOUS}..${COMMIT}"
+            elif [ -n "$PREVIOUS" ] && git cat-file -e "${PREVIOUS}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$COMMIT" "$PREVIOUS"; then
+              printf "Rollback from \`%s\` to \`%s\`:\n\n" "${PREVIOUS:0:12}" "$SHORT_SHA"
+              git log -n 1 --format="- \`%h\` %s" "$COMMIT"
+            else
+              printf "Release commit \`%s\`:\n\n" "$COMMIT"
+              git log -n 1 --format="- \`%h\` %s" "$COMMIT"
+            fi
+          } > dist/release-notes.md
+
+          EXISTING_TARGET="$(git rev-list -n 1 "refs/tags/${RELEASE_TAG}" 2>/dev/null || true)"
+          if [ -n "$EXISTING_TARGET" ] && [ "$EXISTING_TARGET" != "$COMMIT" ]; then
+            echo "::error::Tag '${RELEASE_TAG}' already exists and points to '${EXISTING_TARGET}', expected '${COMMIT}'" >&2
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              dist/berrit-runner-x86_64-linux.tar.gz \
+              dist/berrit-runner-aarch64-linux.tar.gz \
+              dist/SHA256SUMS.txt \
+              --clobber
+            gh release edit "$RELEASE_TAG" \
+              --title "$RELEASE_TAG" \
+              --notes-file dist/release-notes.md \
+              --latest
+          else
+            gh release create "$RELEASE_TAG" \
+              --target "$COMMIT" \
+              --title "$RELEASE_TAG" \
+              --notes-file dist/release-notes.md \
+              --latest \
+              dist/berrit-runner-x86_64-linux.tar.gz \
+              dist/berrit-runner-aarch64-linux.tar.gz \
+              dist/SHA256SUMS.txt
+          fi

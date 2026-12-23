@@ -32,3 +32,11 @@ timeout = "1h"
 run = "CARGO_HOME=\"$PWD/.cargo-cache\" BERRIT_KANI_HOME=\"$PWD/.kani-cache\" just kani"
 labels = ["venus"]
 cache = [".cargo-cache", ".kani-cache", "target"]
+
+[[check]]
+name = "release"
+on = ["release"]
+paths = ["**"]
+workflow = "release.yml"
+releases = { environment = "GitHub Releases", services = ["berrit-runner"] }
+timeout = "1h"

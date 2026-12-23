@@ -153,6 +153,12 @@ Set `isolation.mode = "bubblewrap"` to sandbox job subprocesses in Linux namespa
 }
 ```
 
+**Stable workdirs and mount rules**
+
+- In `bubblewrap` mode, each job checkout is mounted at fixed `/workspace` (`--chdir /workspace`), and the per-scope bare Git mirror's `objects/` directory is mounted read-only at `/run/berrit-git-objects` (with `.git/objects/info/alternates` rewritten accordingly so host `state_dir` paths never leak into the sandbox).
+- In `process-group` mode, jobs run in deterministic `<state_dir>/work/slot-<N>/repo` directories (`0..capacity`), wiped before and after each job so incremental builds keep stable checkout paths across runs.
+- `extraRoBinds` / `extra_ro_binds` entries must be normalized absolute paths without trailing `/`, `.`, `..`, or ASCII control characters, and must not target reserved sandbox mountpoints (`/`, `/proc`, `/dev`, `/tmp`, `/workspace`, `/run/berrit-git-objects`, `/nix/store`, `/nix/var/nix/daemon-socket`).
+
 **Systemd hardening**
 
 - Each enabled instance gets its own unprivileged system user and `0700` `StateDirectory` (`/var/lib/berrit-runner/<name>`, `UMask = "0077"`).
@@ -189,7 +195,7 @@ Instance names `<name>` must match `^[a-z0-9][a-z0-9_-]*$` and be at most 17 cha
 | `isolation.bubblewrap.bindNixDaemon` | `bool` | `nixSupport.enable && config.nix.enable` | Bind-mount `/nix/var/nix/daemon-socket` inside Bubblewrap sandboxes (requires `nix.enable = true`). |
 | `isolation.bubblewrap.shareNet` | `bool` | `true` | Share the host network namespace inside Bubblewrap sandboxes. |
 | `isolation.bubblewrap.useNixosDefaults` | `bool` | `true` | Mount standard NixOS read-only host paths (`/bin`, `/usr`, `/etc/ssl`, `/etc/static`, `/etc/nix`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/passwd`, `/etc/group`, `/run/current-system/sw`). |
-| `isolation.bubblewrap.extraRoBinds` | `listOf singleLineStr` | `[ ]` | Additional absolute host paths (no `..`) mounted read-only inside Bubblewrap sandboxes. |
+| `isolation.bubblewrap.extraRoBinds` | `listOf singleLineStr` | `[ ]` | Additional normalized absolute host paths (no trailing `/`, `.`, `..`, control chars, or reserved sandbox mountpoints) mounted read-only inside Bubblewrap sandboxes. |
 | `nixSupport.enable` | `bool` | `true` | Add `config.nix.package` to service `PATH` and set `NIX_REMOTE = "daemon"` when `config.nix.enable` is true. |
 | `nixSupport.direnv` | `bool` | `true` | Add `pkgs.direnv` to the runner service `PATH`. |
 | `nixSupport.devenv` | `bool` | `false` | Add `pkgs.devenv` to the runner service `PATH`. |
@@ -349,6 +355,28 @@ customImage = berrit-runners.lib.mkOciImage {
 ## Reference & Development
 
 <details>
+<summary>Caching and incremental builds</summary>
+
+When a check declares `cache` paths in `checks.toml`, `berrit-runner` accelerates cache restore and save with copy-on-write reflinks (`FICLONE`) when supported by the filesystem, falling back to in-kernel `copy_file_range` and buffered I/O while preserving source `mtime`s. Combined with stable checkout paths (`/workspace` under Bubblewrap and `<state_dir>/work/slot-<N>/repo` under `process-group`), build tools keep incremental artifacts warm across jobs.
+
+For Rust repositories, point `CARGO_HOME` at an untracked directory such as `.cargo-cache` instead of `.cargo` so caching dependencies never clobbers a tracked `.cargo/config.toml`:
+
+```toml
+# checks.toml
+[[check]]
+name = "check"
+on = ["train"]
+paths = ["**"]
+required = true
+run = "CARGO_HOME=\"$PWD/.cargo-cache\" just check"
+cache = [".cargo-cache", "target"]
+```
+
+Add `.cargo-cache/` (and `.kani-cache/` if caching Kani with `BERRIT_KANI_HOME="$PWD/.kani-cache"`) to `.gitignore`.
+
+</details>
+
+<details>
 <summary>Flake outputs</summary>
 
 Flake URL: **`github:berrit-dev/berrit-runners`** — Supported platforms: `x86_64-linux`, `aarch64-linux`.
@@ -364,7 +392,7 @@ Flake URL: **`github:berrit-dev/berrit-runners`** — Supported platforms: `x86_
 | `nixosModules.default` / `berrit-runner` | NixOS module (`services.berrit-runner.instances.<name>`), defaulting `package` to this flake's `berrit-runner`. |
 | `overlays.default` | Adds `pkgs.berrit-runner` to a Nixpkgs overlay. |
 | `lib.mkOciImage` | Overridable OCI image builder function ([`nix/oci.nix`](nix/oci.nix)). |
-| `devShells.<system>.default` | Development shell with Rust toolchain, `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-fuzz`, `git`, `openssl`, `bubblewrap`, `just`, and `rustup`. |
+| `devShells.<system>.default` | Development shell with Rust toolchain, `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-fuzz`, `curl`, `git`, `openssl`, `bubblewrap`, `just`, `patchelf`, and `rustup`. |
 | `checks.<system>.*` | `berrit-runner-build`, `berrit-runner-fmt`, `berrit-runner-fuzz-fmt`, `berrit-runner-clippy`, `berrit-runner-nextest`, `nixos-module-eval`, `nixos-vm-test`, `oci-image-check`. |
 
 </details>
@@ -430,7 +458,7 @@ bind_nix_store = true      # omitted automatically at runtime if absent on host
 bind_nix_daemon = true     # omitted automatically at runtime if absent on host
 share_net = true
 use_nixos_defaults = true  # mounts existing standard NixOS read-only host paths
-extra_ro_binds = []        # additional absolute host paths (no `..`)
+extra_ro_binds = []        # normalized absolute host paths (no trailing `/`, `.`, `..`, control chars, or reserved mountpoints)
 ```
 
 </details>
@@ -450,12 +478,12 @@ Common [`just`](justfile) tasks:
 
 | Command | Description |
 | --- | --- |
-| `just check` | Run all checks: lockfile pin parity, `cargo fmt --check` (workspace + `fuzz/`), `cargo deny`, `cargo machete`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, and `cargo xtask fuzz --check` (when `BERRIT_NIGHTLY_BIN` is set). |
+| `just check` | Run all checks: lockfile pin parity, `cargo fmt --check` (workspace + `fuzz/`), `cargo deny`, `cargo machete`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, and `cargo xtask fuzz --check` (builds fuzz targets and runs a bounded live libFuzzer smoke pass when `BERRIT_NIGHTLY_BIN` is set). |
 | `just test [args...]` | Run workspace tests via `cargo-nextest` (respects `PROPTEST_CASES` and `NEXTEST_PROFILE`). |
 | `just fmt` | Format workspace and `fuzz/` Rust sources. |
 | `just check-pins` | Verify `flake.lock` and `devenv.lock` pin identical `nixpkgs` and `rust-overlay` revisions. |
-| `just kani [args...]` | Run Kani bounded model checking harnesses (`berrit-runner-core` by default; auto-installs Kani locally on first run). |
-| `just fuzz [args...]` | Build (`--check`), run (`--seconds <N> [target]`), or merge (`--merge`) libFuzzer targets under `fuzz/`. |
+| `just kani [args...]` | Run Kani bounded model checking harnesses (`berrit-runner-core` by default; auto-installs Kani into `BERRIT_KANI_HOME` → `DEVENV_STATE/kani` → `target/kani-home` and enforces an 8 GiB `RLIMIT_AS` guard overridable via `BERRIT_KANI_MAX_MEM_BYTES`, or `0` to disable). |
+| `just fuzz [args...]` | Build and run a bounded live libFuzzer smoke pass (`--check`), fuzz (`--seconds <N> [target]`), or minimize/merge local corpora (`--merge`) for libFuzzer targets under `fuzz/`. |
 | `just build` | Build the `berrit-runner` package with Nix (`nix build --no-link .#berrit-runner --print-build-logs`). |
 | `just flake-check` | Run `nix flake check --print-build-logs` (Rust checks, NixOS module eval tests, NixOS VM test, and OCI image checks). |
 

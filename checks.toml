@@ -6,4 +6,29 @@ required = true
 timeout = "1h"
 run = "CARGO_HOME=\"$PWD/.cargo-cache\" just check && nix flake check"
 labels = ["venus"]
-cache = [".cargo-cache", "target", "fuzz/target"]
+cache = [".cargo-cache", "target"]
+
+[[check]]
+name = "kani"
+on = ["train"]
+paths = [
+  "crates/berrit-runner-core/**",
+  "crates/xtask/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  "devenv.nix",
+  "devenv.yaml",
+  "devenv.lock",
+  "flake.nix",
+  "flake.lock",
+  ".envrc",
+  "justfile",
+  "checks.toml",
+]
+required = true
+timeout = "1h"
+run = "CARGO_HOME=\"$PWD/.cargo-cache\" BERRIT_KANI_HOME=\"$PWD/.kani-cache\" just kani"
+labels = ["venus"]
+cache = [".cargo-cache", ".kani-cache", "target"]

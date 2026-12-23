@@ -1,5 +1,6 @@
 target/
 .cargo-cache/
+.kani-cache/
 .env
 # devenv and direnv state
 .devenv*
@@ -9,7 +10,8 @@ devenv.local.yaml
 # `nix build` output links
 result
 result-*
-# Fuzz run outputs and synced lockfile (committed fuzz/corpus/ is tracked)
+# Fuzz run outputs, local corpora, and synced lockfile
 fuzz/artifacts/
+fuzz/corpus/
 fuzz/coverage/
 fuzz/Cargo.lock
